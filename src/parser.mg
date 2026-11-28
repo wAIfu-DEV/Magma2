@@ -38,6 +38,7 @@ Parser(
     pendingConst bool,
     pendingNoCtx bool,
     pendingDestructor bool,
+    pendingDefault bool,
     pruneNext bool,
     memberContinuationForbiddenDepth u64,
 )
@@ -1702,11 +1703,13 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
         isConst := p.pendingConst
         noContext := p.pendingNoCtx
         isDestructor := p.pendingDestructor
+        isDefaultDestructor := p.pendingDefault
         p.pendingPublic = false
         p.pendingGlobal = false
         p.pendingConst = false
         p.pendingNoCtx = false
         p.pendingDestructor = false
+        p.pendingDefault = false
         namePos := t.pos
         genericOwnerType nt.Type* = none
         name nt.Name*
@@ -1803,6 +1806,19 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
         unsafe:
             localName = *name
         ..
+        isMethodName := false
+        match localName as parsedName:
+        case nt.Name.Composite:
+            isMethodName = true
+        else:
+            isMethodName = false
+        ..
+        if isDefaultDestructor && (not isDestructor || not isMethodName):
+            try errorFatal(p, "DEFAULT_DESTRUCTOR", "default can only modify a destructor method", "expected: default destr Type.method(...) ReturnType:", namePos)
+        ..
+        if isDefaultDestructor && not gl.SAFETY_FEATURES_ENABLED:
+            try errorFatal(p, "SAFETY_FEATURE_DISABLED", "default destructors are disabled by the compiler safety feature flag", "enable SAFETY_FEATURES_ENABLED to use this modifier", namePos)
+        ..
 
         if p.idx < p.file.tokens.count():
             t = try p.peek()
@@ -1860,6 +1876,8 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             registered.sourceHeader = header
             registered.sourceBody = body
             registered.methodOwnerType = ownerType
+            registered.isDestructor = isDestructor
+            registered.defaultDestructor = isDefaultDestructor
             registered.receiverDecl = receiverDecl
             header.decl = registered
             method := try makeGlStmt(p, nt.GlobalStmt.Function(header=header, retType=retType, body=body, isPublic=isPublic, noContext=noContext, isDestructor=isDestructor))
@@ -1898,7 +1916,7 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             ..
 
             if t.kwType == tkt.KwType.PAREN_OP || t.kwType == tkt.KwType.BRACK_OP:
-                if isGlobal || isConst || isDestructor:
+                if isGlobal || isConst || isDestructor || isDefaultDestructor:
                     try errorFatal(p, "FUNCTION_MODIFIER", "global, const, and destr cannot modify a function or struct", "destr applies to methods", namePos)
                 ..
                 header := try parseHeader(p, nameStr)
@@ -1939,7 +1957,7 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
                     ret try makeGlStmt(p, nt.GlobalStmt.Struct(header=header, implements=newImplementedTypes(), isPublic=isPublic))
                 ..
             else:
-                if noContext || isDestructor:
+                if noContext || isDestructor || isDefaultDestructor:
                     try errorFatal(p, "VARIABLE_MODIFIER", "noctx and destr cannot modify a variable", "", namePos)
                 ..
                 varType nt.Type* = none
@@ -1989,13 +2007,14 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             if p.moduleSeen:
                 try nonFatalError(p, "DUPLICATE_MODULE", "duplicate module declaration", "only one module declaration is allowed", t.pos)
             ..
-            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor:
+            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try nonFatalError(p, "MODULE_MODIFIER", "modifiers cannot be applied to module declarations", "", t.pos)
                 p.pendingPublic = false
                 p.pendingGlobal = false
                 p.pendingConst = false
                 p.pendingNoCtx = false
                 p.pendingDestructor = false
+                p.pendingDefault = false
             ..
             p.consume()
             p.moduleSeen = true
@@ -2045,19 +2064,21 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
                 p.pendingConst = false
                 p.pendingNoCtx = false
                 p.pendingDestructor = false
+                p.pendingDefault = false
                 ret none
             ..
             if library.repr == "":
                 try nonFatalError(p, "LINK_LIBRARY", "native library name cannot be empty", "", library.pos)
             ..
             p.consume()
-            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor:
+            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try nonFatalError(p, "LINK_MODIFIER", "modifiers cannot be applied to link directives", "", t.pos)
                 p.pendingPublic = false
                 p.pendingGlobal = false
                 p.pendingConst = false
                 p.pendingNoCtx = false
                 p.pendingDestructor = false
+                p.pendingDefault = false
             ..
             if p.idx < p.file.tokens.count():
                 newline := try p.peek()
@@ -2090,15 +2111,17 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
                 p.pendingConst = false
                 p.pendingNoCtx = false
                 p.pendingDestructor = false
+                p.pendingDefault = false
                 ret none
             ..
-            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor:
+            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try nonFatalError(p, "BUNDLE_MODIFIER", "modifiers cannot be applied to bundle directives", "", t.pos)
                 p.pendingPublic = false
                 p.pendingGlobal = false
                 p.pendingConst = false
                 p.pendingNoCtx = false
                 p.pendingDestructor = false
+                p.pendingDefault = false
             ..
             p.consume()
             if p.idx < p.file.tokens.count():
@@ -2161,8 +2184,15 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             ..
             p.pendingDestructor = true
             ret try parseGlobalStmt(p)
+        elif t.kwType == tkt.KwType.DEFAULT:
+            p.consume()
+            if p.pendingDefault:
+                try nonFatalError(p, "DUPLICATE_MODIFIER", "duplicate default modifier", "a declaration can only be modified by default once", t.pos)
+            ..
+            p.pendingDefault = true
+            ret try parseGlobalStmt(p)
         elif t.kwType == tkt.KwType.ALIAS:
-            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor:
+            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try errorFatal(p, "ALIAS_MODIFIER", "global, const, noctx, and destr cannot modify an alias", "", t.pos)
             ..
             p.consume()
@@ -2178,17 +2208,17 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             registered.isPublic = isPublic
             ret try makeGlStmt(p, nt.GlobalStmt.Alias(id=registered.id, name=try makeName(p, nt.Name.Simple(name=aliasName)), type=aliasType, isPublic=isPublic))
         elif t.kwType == tkt.KwType.UNION:
-            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor:
+            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try errorFatal(p, "UNION_MODIFIER", "global and const cannot modify a union", "", t.pos)
             ..
             ret try parseUnionDecl(p)
         elif t.kwType == tkt.KwType.ENUM:
-            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor:
+            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try errorFatal(p, "ENUM_MODIFIER", "global and const cannot modify an enum", "", t.pos)
             ..
             ret try parseEnumDecl(p)
         elif t.kwType == tkt.KwType.EXTERN:
-            if p.pendingGlobal || p.pendingConst || p.pendingDestructor:
+            if p.pendingGlobal || p.pendingConst || p.pendingDestructor || p.pendingDefault:
                 try errorFatal(p, "EXTERN_MODIFIER", "global, const, and destr cannot modify an external function", "", t.pos)
             ..
             isPublic := p.pendingPublic
@@ -2215,7 +2245,7 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             header.decl = registered
             ret try makeGlStmt(p, nt.GlobalStmt.ExternalFunction(header=header, externalName=externalTk.repr, retType=retType, isPublic=isPublic, noContext=true))
         elif t.kwType == tkt.KwType.LLVM:
-            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor:
+            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try errorFatal(p, "LLVM_MODIFIER", "modifiers cannot be applied to inline LLVM declarations", "", t.pos)
             ..
             p.consume()
@@ -2254,7 +2284,7 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
 
 parseProtoDecl(p Parser*) !nt.GlobalStmt*:
     protoTk := try p.peek()
-    if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor:
+    if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
         try errorFatal(p, "PROTO_MODIFIER", "global, const, noctx, and destr cannot modify a prototype", "", protoTk.pos)
     ..
     p.consume()
@@ -2618,7 +2648,7 @@ registerLocalDecl(p Parser*, name str, type nt.Type*, pos org.FilePos) !decl.Dec
 
 parseUseDecl(p Parser*, isPublic bool, prune bool) !void:
     usePos := p.currPos()
-    if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor:
+    if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
         try nonFatalError(p, "USE_MODIFIER", "only pub may modify a use directive", "", usePos)
     ..
     p.pendingPublic = false
@@ -2626,6 +2656,7 @@ parseUseDecl(p Parser*, isPublic bool, prune bool) !void:
     p.pendingConst = false
     p.pendingNoCtx = false
     p.pendingDestructor = false
+    p.pendingDefault = false
     p.consume()
 
     if p.idx >= p.file.tokens.count():
@@ -2929,6 +2960,7 @@ initCtx(f fctx.FileCtx*) !Parser:
         pendingConst=false,
         pendingNoCtx=false,
         pendingDestructor=false,
+        pendingDefault=false,
         pruneNext=false,
         memberContinuationForbiddenDepth=0,
     )

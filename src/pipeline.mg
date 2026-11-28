@@ -166,13 +166,13 @@ checkParsedGraph(file fctx.FileCtx*, rootPath str, visited ls.List[str]*, files 
     try files.pushRight(ctx.alloc, file)
 ..
 
-pub checkGraph(root fctx.FileCtx*) !error:
+pub checkGraph(root fctx.FileCtx*, strictChecking bool) !error:
     visited := try ls.new[str](ctx.alloc, none)
     defer visited.free()
     files := fctx.emptyFileArray()
     try checkParsedGraph(root, root.path, addrof visited, addrof files, true)
     try link_checker.runGraph(files)
-    ret try safety_checker.runGraph(files)
+    ret try safety_checker.runGraph(files, strictChecking)
 ..
 
 # Reconstruct the dependency-first graph after checking for backend consumers.

@@ -157,6 +157,9 @@ pub Decl(
     sourceBody nt.Stmt*
     externalName str
     methodOwnerType nt.Type*
+    isDestructor bool
+    defaultDestructor bool
+    defaultDestructorDecl Decl*
     receiverDecl Decl*
     isModuleVariable bool
     methodNoContext bool
@@ -455,6 +458,9 @@ registerDeclLocked(module Module*, name str, scope ScopeId, kind DeclKind) !Decl
         sourceBody=none,
         externalName="",
         methodOwnerType=none,
+        isDestructor=false,
+        defaultDestructor=false,
+        defaultDestructorDecl=none,
         receiverDecl=none,
         isModuleVariable=false,
         methodNoContext=false,

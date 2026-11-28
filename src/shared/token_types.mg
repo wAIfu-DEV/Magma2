@@ -105,6 +105,7 @@ pub enum KwType u8(
     SLASH
     INFER
     DESTR
+    DEFAULT
     CONST
     ALIAS
     FOR
@@ -187,6 +188,7 @@ global KwTypeToRepr str[] = [KwType._END]str(
     KwType.SLASH = "/"
     KwType.INFER = ":="
     KwType.DESTR = "destr"
+    KwType.DEFAULT = "default"
     KwType.CONST = "const"
     KwType.ALIAS = "alias"
     KwType.FOR = "for"

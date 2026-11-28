@@ -36,6 +36,10 @@ pub alias ModuleID = str
 
 pub const UNSET str = "unset"
 
+# Compile-time rollback switch for the newer ownership, provenance, and
+# reference-safety analysis.
+pub const SAFETY_FEATURES_ENABLED bool = true
+
 pub global logger lg.Logger
 pub global stdout buf.Writer
 pub global stdin buf.Reader

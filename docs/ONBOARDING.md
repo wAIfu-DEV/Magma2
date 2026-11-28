@@ -187,6 +187,9 @@ The standard library has array, slice, vector, and iterator modules for common c
 
 ## Let Magma help with cleanup
 
+For a precise description of what the compiler checks and what remains your
+responsibility, see [Magma's safety model](safety.md).
+
 Some values own resources, such as allocated strings, files, and network handles. Magma marks ownership in types and lets you register cleanup with `defer`:
 
 ```magma

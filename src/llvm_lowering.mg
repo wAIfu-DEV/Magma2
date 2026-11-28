@@ -456,9 +456,15 @@ primitiveTypeName(primitive nt.PrimitiveType) !$str:
     throw "unresolved primitive type reached LLVM lowering"
 ..
 
+CleanupAction(
+    kind u8
+    statement nt.Stmt*
+    declaration dclr.Decl*
+)
+
 DeferFrame(
     parent DeferFrame*
-    deferred nt.NodeArray[nt.Stmt*]
+    actions ls.List[CleanupAction]
     activeCount u64
     savedCount u64
 )
@@ -488,6 +494,105 @@ loweredTypeName(state LoweringState*, type nt.Type*) !$str:
     else:
         ret try typeName(concrete)
     ..
+..
+
+defaultDestructorForType(type nt.Type*, depth u64) dclr.Decl*:
+    if type == none || depth > 32 || not gl.SAFETY_FEATURES_ENABLED:
+        ret none
+    ..
+    match type as value:
+    case nt.Type.Named:
+        if value.decl != none:
+            if value.decl.defaultDestructorDecl != none:
+                ret value.decl.defaultDestructorDecl
+            ..
+            match value.decl.kind as declarationKind:
+            case dclr.DeclKind.Alias:
+                ret defaultDestructorForType(declarationKind.target, depth + 1)
+            else:
+                ret none
+            ..
+        ..
+        ret none
+    case nt.Type.Templated:
+        ret defaultDestructorForType(value.owner, depth + 1)
+    case nt.Type.Owned:
+        ret defaultDestructorForType(value.ofType, depth + 1)
+    case nt.Type.Throwing:
+        ret defaultDestructorForType(value.ofType, depth + 1)
+    else:
+        ret none
+    ..
+..
+
+declarationValueType(declaration dclr.Decl*) nt.Type*:
+    if declaration == none: ret none ..
+    match declaration.kind as kind:
+    case dclr.DeclKind.Variable: ret kind.type
+    case dclr.DeclKind.Argument: ret kind.type
+    else: ret declaration.declType
+    ..
+..
+
+functionArgumentDeclarations(declaration dclr.Decl*) dclr.DeclArray:
+    if declaration == none: ret dclr.emptyDeclArray() ..
+    match declaration.kind as kind:
+    case dclr.DeclKind.Function: ret kind.args
+    else: ret dclr.emptyDeclArray()
+    ..
+..
+
+invalidateAutomaticDestruction(state LoweringState*, expression nt.Expr*) !void:
+    if expression == none:
+        ret
+    ..
+    node := nt.loadExpressionNode(expression)
+    match addrof node as value:
+    case nt.Expr.Named:
+        declaration := value.decl
+        if declaration != none && defaultDestructorForType(declarationValueType(declaration), 0) != none:
+            id := try strconv.formatUint(declaration.id)
+            defer id.free()
+            try state.output.appendBorrowed("  store i1 false, ptr %destructor.live")
+            try state.output.appendCopy(id)
+            try state.output.appendBorrowed("\n")
+        ..
+    else:
+        ret
+    ..
+..
+
+invalidateAutomaticDestructionForCall(state LoweringState*, target dclr.Decl*, receiver nt.Expr*) !void:
+    if target == none || not target.defaultDestructor || receiver == none:
+        ret
+    ..
+    receiverNode := nt.loadExpressionNode(receiver)
+    match addrof receiverNode as access:
+    case nt.Expr.MemberAccess:
+        receiver = access.owner
+    else:
+        receiverNode = receiverNode
+    ..
+    try invalidateAutomaticDestruction(state, receiver)
+..
+
+statementDestructorDeclaration(statement nt.Stmt*) dclr.Decl*:
+    if statement == none: ret none ..
+    match statement as value:
+    case nt.Stmt.Expression:
+        expressionNode := nt.loadExpressionNode(value.expr)
+        match addrof expressionNode as expression:
+        case nt.Expr.VarDef:
+            if defaultDestructorForType(expression.type, 0) != none: ret expression.decl ..
+        case nt.Expr.VarDefAssign:
+            if defaultDestructorForType(expression.type, 0) != none: ret expression.decl ..
+        else:
+            ret none
+        ..
+    else:
+        ret none
+    ..
+    ret none
 ..
 
 TypeLayout(
@@ -520,6 +625,7 @@ LoweringState(
     continueTarget str
     deferFrame DeferFrame*
     loopDeferBoundary DeferFrame*
+    functionArguments dclr.DeclArray
     hasContext bool
     hasLocalContext bool
     localContextId u64
@@ -715,6 +821,24 @@ appendLocalSlotAlloca(state LoweringState*, declaration dclr.Decl*, type nt.Type
     id := try strconv.formatUint(declaration.id)
     defer id.free()
     try appendEntryAlloca(state, "%slot", id, lowered, "", "")
+    if defaultDestructorForType(type, 0) != none:
+        try appendEntryAlloca(state, "%destructor.live", id, "i1", "", "")
+        try state.entryInitializers.appendBorrowed("  store i1 false, ptr %destructor.live")
+        try state.entryInitializers.appendCopy(id)
+        try state.entryInitializers.appendBorrowed("\n")
+    ..
+..
+
+appendArgumentDestructorState(entryAllocas builder.Builder*, entryInitializers builder.Builder*, declaration dclr.Decl*, type nt.Type*) !void:
+    if declaration == none || defaultDestructorForType(type, 0) == none:
+        ret
+    ..
+    id := try strconv.formatUint(declaration.id)
+    defer id.free()
+    try appendAlloca(entryAllocas, "%destructor.live", id, "i1", "", "")
+    try entryInitializers.appendBorrowed("  store i1 true, ptr %destructor.live")
+    try entryInitializers.appendCopy(id)
+    try entryInitializers.appendBorrowed("\n")
 ..
 
 emitForLoopIndexAllocas(state LoweringState*, statement nt.Stmt*, seen ls.List[u64]*) !void:
@@ -1871,6 +1995,11 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         try state.output.appendBorrowed(", ptr %slot")
         try state.output.appendCopy(id)
         try state.output.appendBorrowed("\n")
+        if defaultDestructorForType(localType, 0) != none:
+            try state.output.appendBorrowed("  store i1 true, ptr %destructor.live")
+            try state.output.appendCopy(id)
+            try state.output.appendBorrowed("\n")
+        ..
         ret try strings.copy("")
     case nt.Expr.VarDefAssignDestructure:
         if value.valueDecl == none || value.errorDecl == none:
@@ -1985,6 +2114,15 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         defer resultType.free()
         pointer := try emitLValuePointer(state, value.assignee)
         defer pointer.free()
+        assigneeNode := nt.loadExpressionNode(value.assignee)
+        match addrof assigneeNode as assignee:
+        case nt.Expr.Named:
+            if assignee.decl != none && defaultDestructorForType(declarationValueType(assignee.decl), 0) != none:
+                try emitAutomaticDestructor(state, assignee.decl)
+            ..
+        else:
+            assigneeNode = assigneeNode
+        ..
         try state.output.appendBorrowed("  store ")
         try state.output.appendCopy(resultType)
         try state.output.appendBorrowed(" ")
@@ -1992,17 +2130,37 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         try state.output.appendBorrowed(", ptr ")
         try state.output.appendCopy(pointer)
         try state.output.appendBorrowed("\n")
+        match addrof assigneeNode as initialized:
+        case nt.Expr.Named:
+            if initialized.decl != none && defaultDestructorForType(declarationValueType(initialized.decl), 0) != none:
+                id := try strconv.formatUint(initialized.decl.id)
+                defer id.free()
+                try state.output.appendBorrowed("  store i1 true, ptr %destructor.live")
+                try state.output.appendCopy(id)
+                try state.output.appendBorrowed("\n")
+            ..
+        else:
+            assigneeNode = assigneeNode
+        ..
         # Keep the deferred local alive through emission and return an
         # independent owned string. Moving assignedValue here would still run
         # its deferred free when this scope exits.
         ret try strings.copy(assignedValue)
     case nt.Expr.DirectCall:
+        if value.decl != none && value.decl.defaultDestructor && value.args.count() > 0:
+            try invalidateAutomaticDestructionForCall(state, value.decl, try value.args.get(0))
+        ..
         ret try emitResolvedCall(state, value.callKind, value.decl, none, value.type, value.args, value.typeArgs)
     case nt.Expr.TemplatedDirectCall:
+        if value.decl != none && value.decl.defaultDestructor && value.args.count() > 0:
+            try invalidateAutomaticDestructionForCall(state, value.decl, try value.args.get(0))
+        ..
         ret try emitResolvedCall(state, value.callKind, value.decl, none, value.type, value.args, value.typeArgs)
     case nt.Expr.IndirectCall:
+        try invalidateAutomaticDestructionForCall(state, value.target, value.owner)
         ret try emitResolvedCall(state, value.callKind, value.target, value.owner, value.type, value.args, value.typeArgs)
     case nt.Expr.TemplatedIndirectCall:
+        try invalidateAutomaticDestructionForCall(state, value.target, value.owner)
         ret try emitResolvedCall(state, value.callKind, value.target, value.owner, value.type, value.args, value.typeArgs)
     case nt.Expr.GenericApply:
         ownerNode := nt.loadExpressionNode(value.owner)
@@ -2079,7 +2237,10 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         middle := try strings.concat(prefix, ", ptr null, i64 1) to i64)")
         ret move middle
     case nt.Expr.Move:
-        ret try emitExpr(state, value.operand)
+        moved := try emitExpr(state, value.operand)
+        onerror moved.free()
+        try invalidateAutomaticDestruction(state, value.operand)
+        ret move moved
     case nt.Expr.Try:
         lowered := try emitTry(state, value.call)
         ret move lowered
@@ -5127,29 +5288,81 @@ emitDeferred(state LoweringState*, statement nt.Stmt*, failing bool) !void:
     ..
 ..
 
+emitAutomaticDestructor(state LoweringState*, declaration dclr.Decl*) !void:
+    if declaration == none:
+        throw "automatic destructor action has no owner declaration"
+    ..
+    destructor := defaultDestructorForType(declarationValueType(declaration), 0)
+    if destructor == none:
+        throw "automatic destructor action has no explicitly marked destructor"
+    ..
+    id := try strconv.formatUint(declaration.id)
+    defer id.free()
+    conditionId := try strconv.formatUint(state.nextValue)
+    defer conditionId.free()
+    state.nextValue = state.nextValue + 1
+    callLabel := try strconv.formatUint(state.nextBlock)
+    defer callLabel.free()
+    state.nextBlock = state.nextBlock + 1
+    endLabel := try strconv.formatUint(state.nextBlock)
+    defer endLabel.free()
+    state.nextBlock = state.nextBlock + 1
+    try state.output.appendBorrowed("  %v")
+    try state.output.appendCopy(conditionId)
+    try state.output.appendBorrowed(" = load i1, ptr %destructor.live")
+    try state.output.appendCopy(id)
+    try state.output.appendBorrowed("\n  br i1 %v")
+    try state.output.appendCopy(conditionId)
+    try state.output.appendBorrowed(", label %destructor.call")
+    try state.output.appendCopy(callLabel)
+    try state.output.appendBorrowed(", label %destructor.end")
+    try state.output.appendCopy(endLabel)
+    try state.output.appendBorrowed("\ndestructor.call")
+    try state.output.appendCopy(callLabel)
+    try state.output.appendBorrowed(":\n  store i1 false, ptr %destructor.live")
+    try state.output.appendCopy(id)
+    try state.output.appendBorrowed("\n  call void @")
+    symbol := try declarationLinkName(destructor)
+    defer symbol.free()
+    try state.output.appendCopy(symbol)
+    try state.output.appendBorrowed("(")
+    if not (try declarationNoContext(destructor)):
+        try state.output.appendBorrowed("ptr ")
+        try appendContextPointer(state.output, state)
+        try state.output.appendBorrowed(", ")
+    ..
+    try state.output.appendBorrowed("ptr %slot")
+    try state.output.appendCopy(id)
+    try state.output.appendBorrowed(")\n  br label %destructor.end")
+    try state.output.appendCopy(endLabel)
+    try state.output.appendBorrowed("\ndestructor.end")
+    try state.output.appendCopy(endLabel)
+    try state.output.appendBorrowed(":\n")
+    current := try strings.concat("destructor.end", endLabel)
+    defer current.free()
+    try setCurrentBlock(state, current)
+..
+
 emitFrameDefers(state LoweringState*, frame DeferFrame*, failing bool) !void:
     index := frame.activeCount
     loop index > 0:
         index = index - 1
         frame.activeCount = index
-        statement := try frame.deferred.get(index)
-        node := nt.loadStatementNode(statement)
-        match addrof node as candidate:
-        case nt.Stmt.Defer:
-            try emitDeferred(state, statement, failing)
-        case nt.Stmt.OnError:
-            try emitDeferred(state, statement, failing)
+        action := try frame.actions.get(index)
+        if action.kind == 1:
+            try emitAutomaticDestructor(state, action.declaration)
         else:
-            continue
+            try emitDeferred(state, action.statement, failing)
         ..
     ..
     frame.activeCount = 0
 ..
 
 freeDeferFrame(frame DeferFrame*) void:
-    if frame.deferred.data != none:
-        ctx.alloc.free(frame.deferred.data)
-        frame.deferred.data = none
+    # SAFETY: this stack frame created and exclusively owns its action list;
+    # the pointer is discarded when the frame returns to emitBody.
+    unsafe:
+        frame.actions.free()
     ..
 ..
 
@@ -5173,18 +5386,30 @@ emitBody(state LoweringState*, statements nt.NodeArray[nt.Stmt*]) !bool:
         try parentCounts.pushRight(DeferCountSnapshot(frame=parentFrame, activeCount=parentFrame.activeCount))
         parentFrame = parentFrame.parent
     ..
-    frame := DeferFrame(parent=state.deferFrame, deferred=nt.emptyStatementArray(), activeCount=0, savedCount=0)
+    frame := DeferFrame(parent=state.deferFrame, actions=try ls.new[CleanupAction](ctx.alloc, none), activeCount=0, savedCount=0)
     defer freeDeferFrame(addrof frame)
+    if state.deferFrame == none:
+        for i := 0 to state.functionArguments.count():
+            argument := try state.functionArguments.get(i)
+            if defaultDestructorForType(declarationValueType(argument), 0) != none:
+                try frame.actions.pushRight(CleanupAction(kind=1, statement=none, declaration=argument))
+                frame.activeCount = frame.activeCount + 1
+            ..
+        ..
+    ..
     for i := 0 to statements.count():
         statement := try statements.get(i)
         node := nt.loadStatementNode(statement)
         match addrof node as candidate:
         case nt.Stmt.Defer:
-            try frame.deferred.pushRight(ctx.alloc, statement)
+            try frame.actions.pushRight(CleanupAction(kind=0, statement=statement, declaration=none))
         case nt.Stmt.OnError:
-            try frame.deferred.pushRight(ctx.alloc, statement)
+            try frame.actions.pushRight(CleanupAction(kind=0, statement=statement, declaration=none))
         else:
-            continue
+            declaration := statementDestructorDeclaration(statement)
+            if declaration != none:
+                try frame.actions.pushRight(CleanupAction(kind=1, statement=none, declaration=declaration))
+            ..
         ..
     ..
     state.deferFrame = addrof frame
@@ -5200,6 +5425,9 @@ emitBody(state LoweringState*, statements nt.NodeArray[nt.Stmt*]) !bool:
             frame.activeCount = frame.activeCount + 1
             continue
         else:
+            if statementDestructorDeclaration(statement) != none:
+                frame.activeCount = frame.activeCount + 1
+            ..
             if try emitStatement(state, statement):
                 terminated = true
                 break
@@ -5899,6 +6127,7 @@ emitFunction(out builder.Builder*, declaration dclr.Decl*, returnType nt.Type*, 
                 try entryValueInitializers.appendBorrowed(", ptr %slot")
                 try entryValueInitializers.appendCopy(id)
                 try entryValueInitializers.appendBorrowed("\n")
+                try appendArgumentDestructorState(addrof entryAllocas, addrof entryInitializers, argument, argumentKind.type)
             else:
                 throw "function argument is not an argument declaration"
             ..
@@ -5914,7 +6143,7 @@ emitFunction(out builder.Builder*, declaration dclr.Decl*, returnType nt.Type*, 
     defer traceGlobals.free()
     bodyOutput := try builder.new()
     defer bodyOutput.free()
-    state := LoweringState(output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock=try strings.copy("entry"), matchBindings=none, genericTypeArgs=nt.emptyTypeArray(), genericTypeParams=dclr.emptyDeclArray(), tryContextDepth=0, tracePushSymbol=tracePushSymbol, traceFunction=try strings.copy(traceFunction), traceFile=declaration.module.path, traceNamespaceHash=hash.string(symbolForTrace), traceGlobals=addrof traceGlobals, nextTraceSite=0)
+    state := LoweringState(output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, functionArguments=functionArgumentDeclarations(declaration), hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock=try strings.copy("entry"), matchBindings=none, genericTypeArgs=nt.emptyTypeArray(), genericTypeParams=dclr.emptyDeclArray(), tryContextDepth=0, tracePushSymbol=tracePushSymbol, traceFunction=try strings.copy(traceFunction), traceFile=declaration.module.path, traceNamespaceHash=hash.string(symbolForTrace), traceGlobals=addrof traceGlobals, nextTraceSite=0)
     loopSlots := try newLoopSlotList()
     defer loopSlots.free()
     try emitForLoopIndexAllocas(addrof state, body, addrof loopSlots)
@@ -6084,6 +6313,7 @@ emitSpecializedFunction(out builder.Builder*, specialization nt.Specialization*,
             try entryValueInitializers.appendBorrowed(", ptr %slot")
             try entryValueInitializers.appendCopy(id)
             try entryValueInitializers.appendBorrowed("\n")
+            try appendArgumentDestructorState(addrof entryAllocas, addrof entryInitializers, argument.decl, argument.type)
         else:
             throw "specialized function argument is not a variable"
         ..
@@ -6099,7 +6329,7 @@ emitSpecializedFunction(out builder.Builder*, specialization nt.Specialization*,
         defer traceFunction.free()
         bodyOutput := try builder.new()
         defer bodyOutput.free()
-        state := LoweringState(output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=signature.returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock=try strings.copy("entry"), matchBindings=none, genericTypeArgs=specialization.typeArgs, genericTypeParams=try specializationParameters(specialization), tryContextDepth=0, tracePushSymbol=tracePushSymbol, traceFunction=try strings.copy(traceFunction), traceFile=specialization.template.module.path, traceNamespaceHash=hash.string(symbol), traceGlobals=addrof traceGlobals, nextTraceSite=0)
+        state := LoweringState(output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=signature.returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, functionArguments=functionArgumentDeclarations(specialization.template), hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock=try strings.copy("entry"), matchBindings=none, genericTypeArgs=specialization.typeArgs, genericTypeParams=try specializationParameters(specialization), tryContextDepth=0, tracePushSymbol=tracePushSymbol, traceFunction=try strings.copy(traceFunction), traceFile=specialization.template.module.path, traceNamespaceHash=hash.string(symbol), traceGlobals=addrof traceGlobals, nextTraceSite=0)
         loopSlots := try newLoopSlotList()
         defer loopSlots.free()
         try emitForLoopIndexAllocas(addrof state, specialization.concreteBody, addrof loopSlots)

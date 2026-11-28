@@ -5186,6 +5186,16 @@ checkGlobal(c Checker*, statement nt.GlobalStmt*) !void:
         match value.methodBody as function:
         case nt.GlobalStmt.Function:
             try checkFunction(c, function.header, function.retType, function.body)
+            if gl.SAFETY_FEATURES_ENABLED && function.header.decl != none && function.header.decl.defaultDestructor:
+                if not isVoidType(function.retType):
+                    throw "a default destructor must return void"
+                ..
+                ownerDeclaration := try typeDeclaration(c, ownerType)
+                if ownerDeclaration.defaultDestructorDecl != none && ownerDeclaration.defaultDestructorDecl != function.header.decl:
+                    throw "a type can declare only one default destructor"
+                ..
+                ownerDeclaration.defaultDestructorDecl = function.header.decl
+            ..
         else:
             throw "method body must be a function"
         ..

@@ -1,8 +1,8 @@
 mod main
 
 # Entrypoint of the frontend, responsible for orchestration and flag handling
-# @author devan
-# @author codex (GPT6 Luna)
+# @author devan - Overall architecture
+# @author codex (GPT6 Luna) - Cache and lowering
 
 use "std:io" io
 use "std:fs" fs
@@ -61,6 +61,7 @@ CompilerFlags(
     emit str
     help bool
     naked bool
+    strictChecking bool
 )
 
 pub main(args str[]) !u32:
@@ -68,9 +69,9 @@ pub main(args str[]) !u32:
 
     allocator := heap.allocator()
 
-    # ----------- #
-    # ARG PARSING #
-    # ----------- #
+# ----------- #
+# ARG PARSING #
+# ----------- #
 
     flags := CompilerFlags(
         threadCnt=0
@@ -87,6 +88,7 @@ pub main(args str[]) !u32:
         emit="exe"
         help=false
         naked=false
+        strictChecking=false
     )
 
     flagsParser := try flag.new(allocator, "magma")
@@ -105,7 +107,8 @@ pub main(args str[]) !u32:
     flagsParser.string(  "input",          'i', addrof flags.input,          "path to the input magma file, alternative to positional arg")
     flagsParser.string(  "emit",           'e', addrof flags.emit,           "what type of output the compiler should write ('exe','llvm') default is 'exe'")
     flagsParser.boolean( "help",           'h', addrof flags.help,           "prints the available args for magma")
-    flagsParser.boolean( "naked",            0, addrof flags.naked,          "use NullAllocator and SingleThreadExecutor as the program default context")
+    flagsParser.boolean( "naked",          'n', addrof flags.naked,          "removes implictly linked system libraries from the base language")
+    flagsParser.boolean( "strict-checking", 0, addrof flags.strictChecking, "shows warnings for safety findings whose state is ambiguous")
 
     flagRes := try flagsParser.parse(args)
     defer flagRes.free()
@@ -126,9 +129,9 @@ pub main(args str[]) !u32:
         throw errors.invalidArgument("--run cannot be used with --emit llvm")
     ..
 
-    # ------------ #
-    # CONTEXT INIT #
-    # ------------ #
+# ------------ #
+# CONTEXT INIT #
+# ------------ #
 
     cores := cpu.coreCount()
     if flags.threadCnt != 0:
@@ -162,11 +165,11 @@ pub main(args str[]) !u32:
         ret 0
     ..
 
-    # ------------- #
-    # FLAG HANDLING #
-    # ------------- #
+# ------------- #
+# FLAG HANDLING #
+# ------------- #
 
-    if flags.help || args.count() == 1:
+    if flags.help || args.count() == 1: # self executable path is passed as first arg
         try flagsParser.writeUsage(gl.stdout.writer())
         ret 0
     ..
@@ -194,9 +197,9 @@ pub main(args str[]) !u32:
         unsafe filePath = posArgs[1]
     ..
 
-    # --------- #
-    # DATA INIT #
-    # --------- #
+# --------- #
+# DATA INIT #
+# --------- #
 
     try gl.initGlobal()
     gl.naked = flags.naked
@@ -211,9 +214,9 @@ pub main(args str[]) !u32:
                         # since parser calls
                         # TODO: delete the concept of circular deps
 
-    # ---------- #
-    # INPUT FILE #
-    # ---------- #
+# ---------- #
+# INPUT FILE #
+# ---------- #
 
     try gl.startLog(.DEBUG)
         .writeLn("# INPUT FILE")
@@ -253,9 +256,9 @@ pub main(args str[]) !u32:
         .writeLn("µs")
         .end()
 
-    # ---------------------- #
-    # MULTITHREADED PIPELINE #
-    # ---------------------- #
+# ---------------------- #
+# MULTITHREADED PIPELINE #
+# ---------------------- #
 
     try gl.startLog(.DEBUG)
         .writeLn("# MULTITHREADED PIPELINE")
@@ -302,12 +305,12 @@ pub main(args str[]) !u32:
         .writeLn("after multithreaded pipeline")
         .end()
 
-    # ----------------------------- #
-    # SYNC SEMANTIC AND TYPE CHECKS #
-    # ----------------------------- #
+# ----------------------------- #
+# SYNC SEMANTIC AND TYPE CHECKS #
+# ----------------------------- #
 
     checkStart := time.ticks()
-    semanticErr := try pipe.checkGraph(f)
+    semanticErr := try pipe.checkGraph(f, flags.strictChecking)
     checkElapsedMs := time.elapsedMs(checkStart)
     if semanticErr.nok():
         throw semanticErr
@@ -317,9 +320,9 @@ pub main(args str[]) !u32:
         .writeLn("after semcheck")
         .end()
 
-    # ------------- #
-    # BITCODE CACHE #
-    # ------------- #
+# ------------- #
+# BITCODE CACHE #
+# ------------- #
 
     backendStartTick := time.ticks()
     cacheLookupStartTick := time.ticks()
@@ -356,9 +359,9 @@ pub main(args str[]) !u32:
 
     cacheLookupElapsedMs := time.elapsedMs(cacheLookupStartTick)
 
-    # ----------------------- #
-    # IR LOWERING AND BACKEND #
-    # ----------------------- #
+# ----------------------- #
+# IR LOWERING AND BACKEND #
+# ----------------------- #
 
     loweringTimings := try backend.lowerPendingModules(addrof pendingModules, addrof cache, flags.optLevel, flags.debug, flags.verbose, f.path, flags.debug)
     loweringElapsedMs := loweringTimings.loweringMs
