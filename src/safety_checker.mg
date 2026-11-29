@@ -1224,7 +1224,7 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
                         ownerOrigin := try ownerOrigins.get(ownerIndex)
                         if ownerOrigin.kind == PointerOriginKind.PARAMETER && (try currentHeaderParameter(a, ownerOrigin.source)):
                             fullPath := try joinPointerPlacePaths(ownerOrigin.path, fieldPath)
-                            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=ownerOrigin.source, path=fullPath, stackSlice=false, uncertain=true, nullOrigin=false))
+                            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=ownerOrigin.source, path=move fullPath, stackSlice=false, uncertain=true, nullOrigin=false))
                         ..
                     ..
                     if origins.count() == 0:
@@ -1249,7 +1249,7 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
                     ownerOrigin := try ownerOrigins.get(i)
                     if ownerOrigin.kind == PointerOriginKind.PARAMETER:
                         path := try strgs.concat(ownerOrigin.path, "[*]")
-                        origin := PointerOrigin(kind=PointerOriginKind.PARAMETER, source=ownerOrigin.source, path=path, stackSlice=false, uncertain=ownerOrigin.uncertain, nullOrigin=false)
+                        origin := PointerOrigin(kind=PointerOriginKind.PARAMETER, source=ownerOrigin.source, path=move path, stackSlice=false, uncertain=ownerOrigin.uncertain, nullOrigin=false)
                         try addPointerOrigin(addrof origins, origin)
                     ..
                 ..
