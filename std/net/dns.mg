@@ -13,7 +13,7 @@ use "std:net/address" as address
 @platform("windows")
 use "std:win/net/dns_impl" as impl
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/net/dns_impl" as impl
 
 pub Options(

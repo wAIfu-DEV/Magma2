@@ -50,10 +50,6 @@ copyNative(input i32, output i32) !bool:
     ret true
 ..
 
-@platform("android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
-copyNative(input i32, output i32) !bool:
-    ret false
-..
 
 pub NativeMetadata(
     kind u8

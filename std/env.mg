@@ -7,7 +7,7 @@ use "std:list" as list
 @platform("windows")
 use "std:win/env_impl" as impl
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/env_impl" as impl
 
 pub get(name str) !$str:

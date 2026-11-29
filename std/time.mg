@@ -6,7 +6,7 @@ use "std:cast" as cast
 @platform("windows")
 use "std:win/time_impl" as impl_time
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/time_impl" as impl_time
 
 # Reads the platform's monotonic high-resolution clock. Use this value only for

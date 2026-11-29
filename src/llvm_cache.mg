@@ -613,6 +613,11 @@ pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threa
         file := try files.get(i)
         digest := try appendModuleLinkInput(addrof linkInputBuilder, cache, file)
         try linkInputDigests.pushRight(move digest)
+        for libraryIndex := 0 to file.nativeLibs.count():
+            library := try file.nativeLibs.get(libraryIndex)
+            try appendLinkField(addrof linkInputBuilder, "native-library")
+            try appendLinkField(addrof linkInputBuilder, library)
+        ..
     ..
     linkInput := try linkInputBuilder.build()
     defer linkInput.free()
@@ -652,6 +657,8 @@ pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threa
     arguments := try ls.new[str](ctx.alloc, cleanupString)
     defer arguments.free()
     try arguments.pushRight(try strings.copy("-Wno-override-module"))
+    try arguments.pushRight(try strings.copy("-target"))
+    try arguments.pushRight(try strings.copy(cache.targetTriple))
     try arguments.pushRight(try strings.copy("-flto=thin"))
     try arguments.pushRight(try strings.copy("-fuse-ld=lld"))
     thinLtoCachePath := try join2(cache.root, "thinlto")
@@ -675,6 +682,14 @@ pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threa
         file := try files.get(i)
         digest := try linkInputDigests.get(i)
         try appendPreparedThinLtoInput(addrof arguments, cache, file, digest, optimizationLevel)
+    ..
+    for i := 0 to files.count():
+        file := try files.get(i)
+        for libraryIndex := 0 to file.nativeLibs.count():
+            library := try file.nativeLibs.get(libraryIndex)
+            libraryFlag := try strings.concat("-l", library)
+            try arguments.pushRight(move libraryFlag)
+        ..
     ..
     linker := try proc.execAsync(executable, arguments.view())
     exitCode := try linker.await()

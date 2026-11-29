@@ -187,7 +187,7 @@ environmentBlock(a allocator.Allocator, entries str[]) !$u16*:
     offset u64 = 0
     onerror a.free(block)
     for i u64 = 0 to count:
-        encoded u16[] = try utf8.utf8To16(a, entries[i])
+        encoded u16[] = try utf8.utf8To16(entries[i])
         units := slices.count(encoded)
         memory.copy(slices.toPtr(encoded), addrof block[offset], units * sizeof u16)
         a.free(slices.toPtr(encoded))

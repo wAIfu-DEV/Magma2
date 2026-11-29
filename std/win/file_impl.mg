@@ -51,8 +51,8 @@ standardHandle(kind u32) ptr:
 
 # Magma globals are thread-local by default. These syscall output slots avoid
 # repeated stack allocation without sharing state between threads.
-gl_writeOnce_written u64
-gl_readOnce_read u64
+gl_writeOnce_written win.DWORD
+gl_readOnce_read win.DWORD
 
 # Writes up to amount bytes once using Win32 WriteFile.
 # O(1) per call.
@@ -68,7 +68,7 @@ writeOnce(handle ptr, next ptr, amount u32) !u64:
       throw errors.native(cast.u64to32(ext_win32_GetLastError()), "WriteFile failed")
    ..
 
-   ret gl_writeOnce_written
+   ret cast.u32to64(gl_writeOnce_written)
 ..
 
 # Writes a string to a Win32 file handle.
@@ -130,7 +130,7 @@ readOnce(handle ptr, next ptr, amount u32) !u64:
 
    # Note: if read == 0 should set EOF flag
    # Future me: what the fuck are you talking about
-   ret gl_readOnce_read
+   ret cast.u32to64(gl_readOnce_read)
 ..
 
 # Reads into a buffer from a Win32 file handle.

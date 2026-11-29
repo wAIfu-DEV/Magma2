@@ -10,7 +10,7 @@ use "std:slices" as slices
 @platform("windows")
 use "std:win/dialog_impl" as impl
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/dialog_impl" as impl
 
 # A named group of comma-separated file extensions, without leading dots.

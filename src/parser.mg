@@ -21,6 +21,7 @@ use "shared/origin" org
 use "decl_resolver" decl
 use "make_absolute" mk_abs
 use "shared/global" gl
+use "compiler_platform" platform
 use "helper/logger" log
 
 
@@ -1665,13 +1666,7 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
         loop true:
             value := try p.peek()
             try ensureTkType(p, value, tkt.TkType.LIT_STR, "expected platform name", "expected a string literal")
-            # The current compiler targets its host. The host OS is inferred
-            # from the current-directory convention; target selection will
-            # replace this once it is exposed by the driver.
-            matchesWindows := value.repr == "windows" && strgs.byteAt(gl.cwd, 1) == 58
-            matchesUnix := value.repr == "linux" && strgs.byteAt(gl.cwd, 0) == 47
-            matchesDefaultArch := value.repr == "x86_64"
-            if matchesWindows || matchesUnix || matchesDefaultArch:
+            if platform.matches(value.repr):
                 matched = true
             ..
             p.consume()

@@ -20,9 +20,9 @@ use "std:win/generation_wait" as generation_wait
 @platform("windows")
 use "std:win/address_wait" as address_wait
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/generation_wait" as generation_wait
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/address_wait" as address_wait
 
 Completion(

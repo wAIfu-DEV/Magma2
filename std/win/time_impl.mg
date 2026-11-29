@@ -19,14 +19,14 @@ FileTime(
     highDateTime u32,
 )
 
-global tickFrequency u64
+global cachedTickFrequency u64
 
 loadTickFrequency() u64:
-    ret ll.atomicLoadAcquireU64(addrof tickFrequency)
+    ret ll.atomicLoadAcquireU64(addrof cachedTickFrequency)
 ..
 
 publishTickFrequency(value u64) void:
-    ll.atomicStoreReleaseU64(addrof tickFrequency, value)
+    ll.atomicStoreReleaseU64(addrof cachedTickFrequency, value)
 ..
 
 fileTimeValue(value FileTime*) u64:
@@ -51,9 +51,9 @@ pub processCpuTimeNs() u64:
 ..
 
 pub ticks() u64:
-    t u64
+    t win.LONGLONG
     ext_win32_QueryPerformanceCounter(addrof t)
-    ret t
+    ret cast.itou(t)
 ..
 
 pub tickFrequency() u64:
@@ -61,7 +61,9 @@ pub tickFrequency() u64:
     if frequency != 0:
         ret frequency
     ..
-    ext_win32_QueryPerformanceFrequency(addrof frequency)
+    signedFrequency win.LONGLONG = 0
+    ext_win32_QueryPerformanceFrequency(addrof signedFrequency)
+    frequency = cast.itou(signedFrequency)
     if frequency != 0: publishTickFrequency(frequency) ..
     ret frequency
 ..

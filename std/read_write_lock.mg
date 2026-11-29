@@ -7,7 +7,7 @@ use "std:llvm" as ll
 @platform("windows")
 use "std:win/thread_impl" as thread_impl
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/thread_impl" as thread_impl
 
 const WRITER_BIT u32 = 2147483648

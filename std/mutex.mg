@@ -6,7 +6,7 @@ use "std:locker" as locker
 @platform("windows")
 use "std:win/mutex_impl" as impl_mutex
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/mutex_impl" as impl_mutex
 
 # Owned native mutex providing blocking mutual exclusion between threads.

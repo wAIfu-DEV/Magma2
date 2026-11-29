@@ -35,6 +35,8 @@ use "src/llvm_cache" llvm_cache
 use "src/llvm_cache_fingerprint" llvm_cache_fingerprint
 use "src/llvm_lowering" llvm_lowering
 use "src/compiler_backend" backend
+use "src/compiler_platform" platform
+use "src/compiler_known" compiler_known
 use "src/tool_versions" tools
 use "src/compiler_helpers" helpers
 use "src/compiler_timings" timings
@@ -59,6 +61,7 @@ CompilerFlags(
     output str
     input str
     emit str
+    target str
     help bool
     naked bool
     strictChecking bool
@@ -86,6 +89,7 @@ pub main(args str[]) !u32:
         output=""
         input=""
         emit="exe"
+        target=""
         help=false
         naked=false
         strictChecking=false
@@ -106,6 +110,7 @@ pub main(args str[]) !u32:
     flagsParser.string(  "output",         'o', addrof flags.output,         "path to the output the compiler will write to")
     flagsParser.string(  "input",          'i', addrof flags.input,          "path to the input magma file, alternative to positional arg")
     flagsParser.string(  "emit",           'e', addrof flags.emit,           "what type of output the compiler should write ('exe','llvm') default is 'exe'")
+    flagsParser.string(  "target",         0, addrof flags.target,         "target triple used by Clang and LLVM")
     flagsParser.boolean( "help",           'h', addrof flags.help,           "prints the available args for magma")
     flagsParser.boolean( "naked",          'n', addrof flags.naked,          "removes implictly linked system libraries from the base language")
     flagsParser.boolean( "strict-checking", 0, addrof flags.strictChecking, "shows warnings for safety findings whose state is ambiguous")
@@ -117,13 +122,6 @@ pub main(args str[]) !u32:
     emitLLVM := flags.emit == "llvm"
     if emitExecutable == false && emitLLVM == false:
         throw errors.invalidArgument("--emit must be either 'exe' or 'llvm'")
-    ..
-    if flags.output == "":
-        if emitLLVM:
-            flags.output = "out.ll"
-        else:
-            flags.output = "out"
-        ..
     ..
     if flags.run && emitLLVM:
         throw errors.invalidArgument("--run cannot be used with --emit llvm")
@@ -203,6 +201,12 @@ pub main(args str[]) !u32:
 
     try gl.initGlobal()
     gl.naked = flags.naked
+    if flags.target == "":
+        gl.targetTriple = compiler_version.TARGET_TRIPLE
+    else:
+        gl.targetTriple = flags.target
+    ..
+    compiler_known.initialize()
 
     try gl.startLog(.DEBUG)
         .writeLn("# DATA INIT")
@@ -329,7 +333,9 @@ pub main(args str[]) !u32:
 
     cacheVersion := try helpers.getCacheVersion(addrof toolVersions)
     defer cacheVersion.free()
-    cache := try llvm_cache.open(gl.cwd, cacheVersion, compiler_version.TARGET_TRIPLE)
+    targetCacheVersion := try strings.concat(cacheVersion, gl.targetTriple)
+    defer targetCacheVersion.free()
+    cache := try llvm_cache.open(gl.cwd, targetCacheVersion, gl.targetTriple)
     defer cache.close()
 
     if flags.explainCache:
@@ -366,6 +372,16 @@ pub main(args str[]) !u32:
     loweringTimings := try backend.lowerPendingModules(addrof pendingModules, addrof cache, flags.optLevel, flags.debug, flags.verbose, f.path, flags.debug)
     loweringElapsedMs := loweringTimings.loweringMs
     assemblyWaitElapsedMs := loweringTimings.assemblyWaitMs
+
+    if flags.output == "":
+        if emitLLVM:
+            flags.output = "out.ll"
+        elif platform.isWindows():
+            flags.output = "out.exe"
+        else:
+            flags.output = "out"
+        ..
+    ..
 
     linkOutput := try path.join([]str(gl.cwd, flags.output))
     defer linkOutput.free()

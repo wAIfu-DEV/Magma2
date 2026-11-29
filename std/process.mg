@@ -10,7 +10,7 @@ use "std:time" as time
 @platform("windows")
 use "std:win/process_impl" as impl_process
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/process_impl" as impl_process
 
 # A spawned child process. A Process owns its native process resource and must

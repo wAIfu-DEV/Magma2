@@ -8,7 +8,7 @@ use "std:llvm" as ll
 @platform("windows")
 use "std:win/thread_impl" as thread_impl
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/thread_impl" as thread_impl
 
 pub AdaptiveSpinLock impl locker.Locker(

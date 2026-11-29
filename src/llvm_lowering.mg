@@ -19,6 +19,7 @@ use "shared/origin" org
 use "shared/token_types" tokens
 use "shared/global" gl
 use "compiler_version" compilerVersion
+use "compiler_known" known
 
 use "shared/node_types" nt
 use "decl_resolver" dclr
@@ -2870,9 +2871,9 @@ layoutOfType(type nt.Type*, depth u64) !TypeLayout:
     ..
     match type as value:
     case nt.Type.Pointer:
-        ret TypeLayout(size=8, alignment=8)
+        ret try pointerTypeLayout()
     case nt.Type.Function:
-        ret TypeLayout(size=8, alignment=8)
+        ret try pointerTypeLayout()
     case nt.Type.Slice:
         ret TypeLayout(size=16, alignment=8)
     case nt.Type.Owned:
@@ -2892,7 +2893,7 @@ layoutOfType(type nt.Type*, depth u64) !TypeLayout:
             simpleType := try typeName(type)
             defer simpleType.free()
             if strings.compare(simpleType, "ptr"):
-                ret TypeLayout(size=8, alignment=8)
+                ret try pointerTypeLayout()
             elif strings.compare(simpleType, "i1") || strings.compare(simpleType, "i8"):
                 ret TypeLayout(size=1, alignment=1)
             elif strings.compare(simpleType, "i16") || strings.compare(simpleType, "half"):
@@ -2959,6 +2960,17 @@ layoutOfType(type nt.Type*, depth u64) !TypeLayout:
     else:
         throw "unsupported type in aggregate layout"
     ..
+..
+
+pointerTypeLayout() !TypeLayout:
+    pointerRepresentation := known.resolve("c.pointer")
+    if strings.compare(pointerRepresentation, "u32"):
+        ret TypeLayout(size=4, alignment=4)
+    ..
+    if strings.compare(pointerRepresentation, "u64"):
+        ret TypeLayout(size=8, alignment=8)
+    ..
+    throw "compiler-known pointer type has an unsupported representation"
 ..
 
 alignmentType(alignment u64) str:
@@ -7522,7 +7534,7 @@ appendMainArgumentsHelper(out builder.Builder*) !void:
 ..
 
 mainTargetIsWindows() bool:
-    target := compilerVersion.TARGET_TRIPLE
+    target := gl.targetTriple
     if target.__byteCount < 7:
         ret false
     ..
@@ -7785,6 +7797,9 @@ pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
     output := try builder.new()
     defer output.free()
     try output.appendBorrowed("; Magma module\n")
+    try output.appendBorrowed("target triple = \"")
+    try output.appendCopy(gl.targetTriple)
+    try output.appendBorrowed("\"\n")
     try output.appendBorrowed("%type.error = type { ptr, i32, i16, i16 }\n")
     try output.appendBorrowed("%type.str = type { ptr, i64, ptr, ptr }\n")
     try output.appendBorrowed("%type.slice = type { ptr, i64 }\n")

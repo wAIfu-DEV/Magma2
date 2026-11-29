@@ -47,7 +47,7 @@ ext ext_socket socket(domain c.int, kind c.int, protocol c.int) c.int
 ext ext_bind bind(fd c.int, addr ptr, length c.unsigned_int) c.int
 ext ext_listen listen(fd c.int, backlog c.int) c.int
 ext ext_accept accept(fd c.int, addr ptr, length c.unsigned_int*) c.int
-@platform("linux", "android")
+@platform("linux")
 ext ext_accept4 accept4(fd c.int, addr ptr, length c.unsigned_int*, flags c.int) c.int
 ext ext_connect connect(fd c.int, addr ptr, length c.unsigned_int) c.int
 ext ext_close close(fd c.int) c.int
@@ -61,11 +61,8 @@ ext ext_setsockopt setsockopt(fd c.int, level c.int, name c.int, value ptr, leng
 ext ext_getsockname getsockname(fd c.int, addr ptr, length c.unsigned_int*) c.int
 ext ext_getpeername getpeername(fd c.int, addr ptr, length c.unsigned_int*) c.int
 
-@platform("linux", "android")
+@platform("linux")
 ext ext_errno_location __errno_location() i32*
-
-@platform("darwin", "ios", "freebsd", "netbsd", "openbsd")
-ext ext_errno_location __error() i32*
 
 lastFailure(message str) error:
     code i32 = 0
@@ -95,34 +92,14 @@ ptrToFd(handle ptr) i32:
     ret cast.i64to32(cast.utoi(cast.ptou(handle)))
 ..
 
-@platform("linux", "android")
+@platform("linux")
 nativeIpv6Family() i32:
     ret 10
 ..
 
-@platform("darwin", "ios")
-nativeIpv6Family() i32:
-    ret 30
-..
-
-@platform("freebsd")
-nativeIpv6Family() i32:
-    ret 28
-..
-
-@platform("netbsd", "openbsd")
-nativeIpv6Family() i32:
-    ret 24
-..
-
-@platform("linux", "android")
+@platform("linux")
 nativeNonBlockingFlag() i32:
     ret 2048
-..
-
-@platform("darwin", "ios", "freebsd", "netbsd", "openbsd")
-nativeNonBlockingFlag() i32:
-    ret 4
 ..
 
 nativeFamily(family u8) !i32:
@@ -185,7 +162,7 @@ pub openBlocking(family u8, kind u8) !ptr:
     ret fdToPtr(fd)
 ..
 
-@platform("linux", "android")
+@platform("linux")
 pub openNonBlocking(family u8, kind u8) !ptr:
     domain := try nativeFamily(family)
     nativeKind i32 = 1 | 2048 | 0x80000
@@ -195,14 +172,6 @@ pub openNonBlocking(family u8, kind u8) !ptr:
     fd i32 = ext_socket(domain, nativeKind, 0)
     if fd < 0: throw lastFailure("socket creation failed") ..
     ret fdToPtr(fd)
-..
-
-@platform("darwin", "ios", "freebsd", "netbsd", "openbsd")
-pub openNonBlocking(family u8, kind u8) !ptr:
-    handle := try openBlocking(family, kind)
-    onerror close(handle)
-    try setNonBlocking(handle, true)
-    ret handle
 ..
 
 pub bind(handle ptr, endpoint address.Endpoint) !void:
@@ -229,21 +198,13 @@ pub acceptBlocking(handle ptr) !ptr:
     ret fdToPtr(fd)
 ..
 
-@platform("linux", "android")
+@platform("linux")
 pub acceptNonBlocking(handle ptr) !ptr:
     storage SockAddrStorage
     length u32 = cast.u64to32(sizeof SockAddrStorage)
     fd i32 = ext_accept4(ptrToFd(handle), addrof storage, addrof length, 2048 | 0x80000)
     if fd < 0: throw lastFailure("socket accept failed") ..
     ret fdToPtr(fd)
-..
-
-@platform("darwin", "ios", "freebsd", "netbsd", "openbsd")
-pub acceptNonBlocking(handle ptr) !ptr:
-    accepted := try acceptBlocking(handle)
-    onerror close(accepted)
-    try setNonBlocking(accepted, true)
-    ret accepted
 ..
 
 pub connect(handle ptr, endpoint address.Endpoint) !void:

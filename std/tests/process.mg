@@ -93,7 +93,7 @@ runSpawnTest() !void:
     try process.exec("cmd.exe", cleanupArgs)
 ..
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 runExecTest() !void:
     args := [2]str
     args[0] = "-c"
@@ -111,7 +111,7 @@ runExecTest() !void:
     if try child.await() != 0: throw errors.failure("replacement child environment was not installed") ..
 ..
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 runSpawnTest() !void:
     args := [2]str
     args[0] = "-c"

@@ -47,6 +47,7 @@ pub global stdin buf.Reader
 pub global cwd str = UNSET
 pub global stdLibRoot str = UNSET
 pub global mainUniqueName str = UNSET
+pub global targetTriple str = UNSET
 
 pub global errTraceSlots u64 = 1024
 pub global naked bool

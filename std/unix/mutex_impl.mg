@@ -3,7 +3,7 @@ mod mutex_impl_unix
 
 
 use "std:c" as c
-@platform("linux", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 link "pthread"
 
 use "std:cast" as cast

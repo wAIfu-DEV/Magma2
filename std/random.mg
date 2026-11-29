@@ -3,14 +3,12 @@ mod random
 
 use "std:slices" as slices
 
-@platform("linux", "android")
+@platform("linux")
 use "std:linux/random_impl" as impl
 
 @platform("windows")
 use "std:win/random_impl" as impl
 
-@platform("ios", "darwin", "freebsd", "netbsd", "openbsd")
-use "std:unix/random_impl" as impl
 
 # Stateful deterministic pseudo-random number generator.
 pub Random(

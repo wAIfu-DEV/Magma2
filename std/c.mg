@@ -36,3 +36,5 @@ pub alias intptr_t = @compiler_known_type("c.intptr_t")
 pub alias uintptr_t = @compiler_known_type("c.uintptr_t")
 # Target-defined C wide-character code-unit type.
 pub alias wchar_t = @compiler_known_type("c.wchar_t")
+# Target-defined C pointer type; acts as its backing numerical type (u64 or u32)
+pub alias pointer = @compiler_known_type("c.pointer")

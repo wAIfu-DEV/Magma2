@@ -15,7 +15,7 @@ use "std:slices"    as slices
 @platform("windows")
 use "std:win/file_impl" as impl_file
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/file_impl" as impl_file
 
 # File handle wrapper and state.

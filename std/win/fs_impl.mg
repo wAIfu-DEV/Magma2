@@ -206,15 +206,6 @@ pub setPermissions(path str, permissions u32) !void:
     ..
 ..
 
-pathCall(path str, operation (win.LPCWSTR) win.BOOL, message str) !void:
-    a := ctx.alloc
-    wide := try utf8.utf8To16NT(path)
-    defer slices.free(wide)
-    if operation(slices.toPtr(wide)) == 0:
-        throw errors.native(ext_GetLastError(), message)
-    ..
-..
-
 pub makeDir(path str) !void:
     a := ctx.alloc
     wide := try utf8.utf8To16NT(path)
@@ -226,15 +217,23 @@ pub makeDir(path str) !void:
 
 pub removeDir(path str) !void:
     a := ctx.alloc
-    try pathCall(path, ext_RemoveDirectoryW, "RemoveDirectoryW failed")
+    wide := try utf8.utf8To16NT(path)
+    defer slices.free(wide)
+    if ext_RemoveDirectoryW(slices.toPtr(wide)) == 0:
+        throw errors.native(ext_GetLastError(), "RemoveDirectoryW failed")
+    ..
 ..
 
 pub setCurrentDir(path str) !void:
     a := ctx.alloc
-    try pathCall(path, ext_SetCurrentDirectoryW, "SetCurrentDirectoryW failed")
+    wide := try utf8.utf8To16NT(path)
+    defer slices.free(wide)
+    if ext_SetCurrentDirectoryW(slices.toPtr(wide)) == 0:
+        throw errors.native(ext_GetLastError(), "SetCurrentDirectoryW failed")
+    ..
 ..
 
-move(source str, destination str, flags u32) !void:
+moveFile(source str, destination str, flags u32) !void:
     a := ctx.alloc
     sourceWide := try utf8.utf8To16NT(source)
     defer slices.free(sourceWide)
@@ -247,12 +246,12 @@ move(source str, destination str, flags u32) !void:
 
 pub rename(source str, destination str) !void:
     a := ctx.alloc
-    try move(source, destination, 0)
+    try moveFile(source, destination, 0)
 ..
 
 pub replace(source str, destination str) !void:
     a := ctx.alloc
-    try move(source, destination, 9)
+    try moveFile(source, destination, 9)
 ..
 
 pub copyFile(source str, destination str) !void:
@@ -421,8 +420,10 @@ walkInner(root str, visit fn(str, bool) !void) !void:
         ..
         nameWide u16[] = slices.fromPtr(namePtr, nameCount)
         name := try utf8.utf16to8(nameWide)
+        onerror name.free()
         if strings.compare(name, ".") == false && strings.compare(name, "..") == false:
             child := try join(root, name)
+            onerror child.free()
             isDirectory bool = (*attributes & 0x10) != 0
             try visit(child, isDirectory)
             if isDirectory:

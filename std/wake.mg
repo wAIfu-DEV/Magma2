@@ -6,7 +6,7 @@ use "std:errors" as errors
 @platform("windows")
 use "std:win/wake_impl" as impl_wake
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/wake_impl" as impl_wake
 
 # A condition variable plus an internal counter.

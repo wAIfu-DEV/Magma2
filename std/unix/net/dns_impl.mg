@@ -17,24 +17,9 @@ pub Resolved(endpoints address.Endpoint*, count u64)
 ext ext_getaddrinfo getaddrinfo(node u8*, service u8*, hints AddrInfo*, result AddrInfo**) i32
 ext ext_freeaddrinfo freeaddrinfo(result AddrInfo*) void
 
-@platform("linux", "android")
+@platform("linux")
 nativeIpv6Family() i32:
     ret 10
-..
-
-@platform("darwin", "ios")
-nativeIpv6Family() i32:
-    ret 30
-..
-
-@platform("freebsd")
-nativeIpv6Family() i32:
-    ret 28
-..
-
-@platform("netbsd", "openbsd")
-nativeIpv6Family() i32:
-    ret 24
 ..
 
 decode(native ptr) !address.Endpoint:

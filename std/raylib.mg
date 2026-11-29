@@ -5,6 +5,7 @@ mod raylib
 
 
 use "std:c" as c
+
 @platform("windows")
 link "vendor/raylib/win/raylib.lib"
 @platform("windows")
@@ -28,17 +29,6 @@ link "m"
 link "pthread"
 @platform("linux")
 link "rt"
-
-@platform("darwin")
-link "vendor/raylib/mac/libraylib.a"
-@platform("darwin")
-link "framework:Cocoa"
-@platform("darwin")
-link "framework:CoreVideo"
-@platform("darwin")
-link "framework:IOKit"
-@platform("darwin")
-link "framework:OpenGL"
 
 use "std:allocator" as alc
 use "std:strings"   as strings

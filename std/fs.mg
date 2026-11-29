@@ -11,7 +11,7 @@ use "std:iterator" as iterator
 @platform("windows")
 use "std:win/fs_impl" as impl_fs
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/fs_impl" as impl_fs
 
 # Reads an entire file into an owned string.

@@ -10,7 +10,7 @@ use "std:memory"    as mem
 @platform("windows")
 use "std:win/heap_impl" as impl_heap
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/heap_impl" as impl_heap
 
 # Returns an allocator object that uses the OS's standard heap allocation methods.

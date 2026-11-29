@@ -6,14 +6,12 @@ use "std:errors" as errors
 use "std:slices" as slices
 use "std:net/socket" as socket
 
-@platform("linux", "android")
+@platform("linux")
 use "std:linux/net/poll_impl" as impl
 
 @platform("windows")
 use "std:win/net/poll_impl" as impl
 
-@platform("darwin", "ios", "freebsd", "netbsd", "openbsd")
-use "std:unix/net/poll_impl" as impl
 
 pub const READ u32 = 1
 pub const WRITE u32 = 2

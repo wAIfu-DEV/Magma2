@@ -11,7 +11,7 @@ use "std:locker" as locker
 @platform("windows")
 use "std:win/thread_impl" as impl_thread
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/thread_impl" as impl_thread
 
 # Busy-waiting lock intended only for very short, non-blocking critical sections.

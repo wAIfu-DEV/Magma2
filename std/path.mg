@@ -10,7 +10,7 @@ use "std:builder" as builder
 @platform("windows")
 use "std:win/path_impl" as impl_path
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/path_impl" as impl_path
 
 # Returns the preferred path-separator byte for the current platform.

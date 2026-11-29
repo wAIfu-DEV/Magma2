@@ -11,7 +11,7 @@ use "std:slices" as slices
 @platform("windows")
 use "std:win/net/socket_impl" as impl
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/net/socket_impl" as impl
 
 pub const TYPE_STREAM u8 = 1

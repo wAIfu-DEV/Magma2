@@ -8,7 +8,7 @@ use "std:cast" as cast
 @platform("windows")
 use "std:win/thread_impl" as impl_thread
 
-@platform("linux", "android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
+@platform("linux")
 use "std:unix/thread_impl" as impl_thread
 
 # A joinable native thread. The context is borrowed and must remain valid until

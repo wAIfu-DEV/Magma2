@@ -31,4 +31,6 @@ Place the directive directly before a declaration that only belongs on the selec
 
 ## Technical details
 
-`src/parser.mg` (`parseGlobalStmt`). This directive controls whether the following module-level declaration is parsed. Its arguments are string literals.
+`src/parser.mg` (`parseGlobalStmt`). This directive controls whether the following module-level declaration is parsed. Its arguments are string literals and are matched against the target triple selected with `--target` (or the compiler's default triple). Recognized aliases include `android` for Android environment spellings such as `androideabi`, and `darwin` for macOS triple spellings such as `macosx`.
+
+Architecture components can be matched directly as well. For example, `@platform("i686")` selects an i686 target such as `i686-pc-windows-msvc` or `i686-unknown-linux-gnu`.

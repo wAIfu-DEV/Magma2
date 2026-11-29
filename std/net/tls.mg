@@ -12,9 +12,6 @@ use "std:linux/net/tls_impl" as impl
 @platform("windows")
 use "std:win/net/tls_impl" as impl
 
-@platform("android", "ios", "darwin", "freebsd", "netbsd", "openbsd")
-use "std:net/tls_unsupported" as impl
-
 pub const WANT_NONE u8 = 0
 pub const WANT_READ u8 = 1
 pub const WANT_WRITE u8 = 2
