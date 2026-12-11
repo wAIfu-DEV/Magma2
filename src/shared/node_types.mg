@@ -341,6 +341,44 @@ pub enum PrimitiveType u8(
     None,
 )
 
+pub enum NumberCastKind u8(
+    LOSSY
+    SAFE
+    TRUNC
+    EXT
+)
+
+pub numberCastDirectiveName(kind NumberCastKind) str:
+    if kind == NumberCastKind.SAFE: ret "cast_number_safe" ..
+    if kind == NumberCastKind.TRUNC: ret "cast_number_trunc" ..
+    if kind == NumberCastKind.EXT: ret "cast_number_ext" ..
+    ret "cast_number_lossy"
+..
+
+pub enum NumberCastOperation u8(
+    UNRESOLVED
+    IDENTITY
+    TRUNC
+    SEXT
+    ZEXT
+    SITOFP
+    UITOFP
+    FPEXT
+    FPTRUNC
+)
+
+pub numberCastOpcode(operation NumberCastOperation) !str:
+    if operation == NumberCastOperation.TRUNC: ret "trunc" ..
+    if operation == NumberCastOperation.SEXT: ret "sext" ..
+    if operation == NumberCastOperation.ZEXT: ret "zext" ..
+    if operation == NumberCastOperation.SITOFP: ret "sitofp" ..
+    if operation == NumberCastOperation.UITOFP: ret "uitofp" ..
+    if operation == NumberCastOperation.FPEXT: ret "fpext" ..
+    if operation == NumberCastOperation.FPTRUNC: ret "fptrunc" ..
+    if operation == NumberCastOperation.IDENTITY: ret "" ..
+    throw "number cast has no checked operation"
+..
+
 pub enum CallKind u8(
     Unresolved,
     Indirect,
@@ -368,6 +406,7 @@ pub union Expr impl Node(
     Array(type Type*, length Expr*, inferLength bool, resolvedLength u64, hasResolvedLength bool, resolvedIndices NodeArray[u64])
     Embed(path str)
     CompilerKnown(name str, resolvedValue str)
+    NumberCast(type Type*, sourceType Type*, operand Expr*, kind NumberCastKind, operation NumberCastOperation)
     InlineLLVM(type Type*, operation str, args NodeArray[Expr*])
     VarDef(type Type*, name str, decl declr.Decl*, boundedCount str, sourcePos origin.FilePos)
     VarDefAssign(type Type*, name str, assignment Expr*, decl declr.Decl*, sourcePos origin.FilePos)
@@ -397,6 +436,10 @@ pub Specialization impl Node(
     concreteType Type*
     concreteHeader Header*
     concreteBody Stmt*
+    requestFilePath str
+    requestPos origin.FilePos
+    requestStart u64
+    requestEnd u64
     isFunction bool
     state u8
 )

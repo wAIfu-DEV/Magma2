@@ -253,6 +253,8 @@ Notation: `...` means repetition; brackets in grammar examples denote optional/r
 
 **Bitwise operators.** Syntax: binary `&`, `|`, `^`, `<<`, `>>`; `~` is prefix bitwise complement. See the [detailed guide](syntax/bitwise-operators.md) for usage examples and technical notes. Example: `flags := readFlags() & mask ↵ shifted := flags << 2`.
 
+**Number cast directives.** Convert between numeric types with compile-time checks. See the [number cast guide](syntax/number-cast-directives.md). Example: `value := @cast_number_trunc(u64, i32, bits)`.
+
 **Inline LLVM expression.** Syntax: `@llvm("operation", operand..., ResultType)`; the final argument is a type. See the [detailed guide](syntax/inline-llvm-expression.md) for usage examples and technical notes. Example: `value := @llvm("add", left, right, i32)`.
 
 **Embed expression.** Syntax: `@embed("path")`. See the [detailed guide](syntax/embed-expression.md) for usage examples and technical notes. Example: `icon := @embed("assets/icon.png")`.

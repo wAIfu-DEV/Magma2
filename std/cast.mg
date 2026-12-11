@@ -2,6 +2,7 @@ mod cast
 # Explicit pointer, integer, and floating-point conversions.
 # @warning Narrowing conversions discard bits when the value does not fit.
 
+use "std:core" as core
 use "std:llvm" as ll
 
 # Reinterprets an untyped pointer as a pointer to T without changing its address.
@@ -11,6 +12,33 @@ use "std:llvm" as ll
 #   typed := cast.reinterpret[Header](raw)
 pub reinterpret[T](x ptr) T*:
     ret ll.reinterpret[T](x)
+..
+
+pub checked[T, K](x T) !K:
+    t0 core.TypeInfo = typeinfo T
+    t1 core.TypeInfo = typeinfo K
+
+    if t0.size != t1.size:
+        throw "cannot convert to type: size doesn't match"
+    ..
+
+    if t0.alignment != t1.alignment:
+        throw "cannot convert to type: alignment doesn't match"
+    ..
+
+    ret *ll.reinterpret[K](addrof x)
+..
+
+pub unchecked[T, K](x T) K:
+    ret *ll.reinterpret[K](addrof x)
+..
+
+pub numLossy[T, K](x T) K:
+    ret @cast_number_lossy(T, K, x)
+..
+
+pub num[T, K](x T) K:
+    ret @cast_number_safe(T, K, x)
 ..
 
 # Casts a pointer to u64.

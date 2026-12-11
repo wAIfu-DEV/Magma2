@@ -5,6 +5,7 @@ link "ws2_32"
 
 use "std:c" as c
 use "std:cast" as cast
+use "std:checked" as checked
 use "std:errors" as errors
 use "std:slices" as slices
 use "std:strings" as strings
@@ -12,7 +13,7 @@ use "std:net/address" as address
 use "std:net/byte_order" as byte_order
 use "std:win/net/runtime" as runtime
 
-SockAddrIn(family u16, port u16, addr u32, zero u64)
+SockAddrIn(family u16, port u16, addr u32, reserved0 u64)
 SockAddrIn6(family u16, port u16, flowInfo u32, addr0 u32, addr1 u32, addr2 u32, addr3 u32, scopeId u32)
 SockAddrStorage(part0 u128, part1 u128, part2 u128, part3 u128, part4 u128, part5 u128, part6 u128, part7 u128)
 WsaData(part0 u128, part1 u128, part2 u128, part3 u128, part4 u128, part5 u128, part6 u128, part7 u128, part8 u128, part9 u128, part10 u128, part11 u128, part12 u128, part13 u128, part14 u128, part15 u128, part16 u128, part17 u128, part18 u128, part19 u128, part20 u128, part21 u128, part22 u128, part23 u128, part24 u128, part25 u128, part26 u128, part27 u128, part28 u128, part29 u128, part30 u128, part31 u128)
@@ -73,14 +74,14 @@ nativeFamily(family u8) !i32:
 fillAddress(endpoint address.Endpoint, storage SockAddrStorage*) !NativeAddress:
     family := try nativeFamily(endpoint.address.family)
     if endpoint.address.family == address.FAMILY_IPV4:
-        native SockAddrIn* = storage
+        native SockAddrIn* = cast.reinterpret[SockAddrIn](storage)
         native.family = cast.u64to16(cast.itou(family))
         byte_order.store16(addrof native.port, endpoint.port)
         byte_order.store32(addrof native.addr, endpoint.address.word0)
-        native.zero = 0
-        ret NativeAddress(pointer=native, length=cast.u64to32(sizeof SockAddrIn))
+        native.reserved0 = 0
+        ret NativeAddress(pointer=native, length=cast.i64to32(cast.utoi(sizeof SockAddrIn)))
     ..
-    native6 SockAddrIn6* = storage
+    native6 SockAddrIn6* = cast.reinterpret[SockAddrIn6](storage)
     native6.family = cast.u64to16(cast.itou(family))
     byte_order.store16(addrof native6.port, endpoint.port)
     native6.flowInfo = 0
@@ -89,17 +90,17 @@ fillAddress(endpoint address.Endpoint, storage SockAddrStorage*) !NativeAddress:
     byte_order.store32(addrof native6.addr2, endpoint.address.word2)
     byte_order.store32(addrof native6.addr3, endpoint.address.word3)
     native6.scopeId = 0
-    ret NativeAddress(pointer=native6, length=cast.u64to32(sizeof SockAddrIn6))
+    ret NativeAddress(pointer=native6, length=cast.i64to32(cast.utoi(sizeof SockAddrIn6)))
 ..
 
 readAddress(storage SockAddrStorage*) !address.Endpoint:
-    native SockAddrIn* = storage
+    native SockAddrIn* = cast.reinterpret[SockAddrIn](storage)
     if native.family == 2:
         word u32 = byte_order.load32(addrof native.addr)
         ip := address.ipv4(cast.u64to8((word >> 24) & 255), cast.u64to8((word >> 16) & 255), cast.u64to8((word >> 8) & 255), cast.u64to8(word & 255))
         ret address.Endpoint(address=ip, port=byte_order.load16(addrof native.port))
     ..
-    native6 SockAddrIn6* = storage
+    native6 SockAddrIn6* = cast.reinterpret[SockAddrIn6](storage)
     ip6 := address.ipv6(byte_order.load32(addrof native6.addr0), byte_order.load32(addrof native6.addr1), byte_order.load32(addrof native6.addr2), byte_order.load32(addrof native6.addr3))
     ret address.Endpoint(address=ip6, port=byte_order.load16(addrof native6.port))
 ..
@@ -108,7 +109,13 @@ checkedLength(length u64) !i32:
     if length > 0x7FFFFFFF:
         throw errors.invalidArgument("socket buffer exceeds native limit")
     ..
-    ret cast.u64to32(length)
+
+    newLength, err := checked.iToI32(checked.uToI(length))
+    if err.nok():
+        throw errors.invalidArgument("socket buffer size is invalid")
+    ..
+
+    ret newLength
 ..
 
 pub openBlocking(family u8, kind u8) !ptr:
@@ -143,7 +150,7 @@ pub bind(handle ptr, endpoint address.Endpoint) !void:
 ..
 
 pub listen(handle ptr, backlog u32) !void:
-    if ext_listen(socketValue(handle), cast.u64to32(backlog)) != 0:
+    if ext_listen(socketValue(handle), try checkedLength(backlog)) != 0:
         throw nativeFailure("socket listen failed")
     ..
 ..
@@ -151,7 +158,7 @@ pub listen(handle ptr, backlog u32) !void:
 pub acceptBlocking(handle ptr) !ptr:
     try runtime.ensure()
     storage SockAddrStorage
-    length i32 = cast.u64to32(sizeof SockAddrStorage)
+    length i32 = cast.i64to32(cast.utoi(sizeof SockAddrStorage))
     value u64 = ext_accept(socketValue(handle), addrof storage, addrof length)
     if value == 0 - 1:
         throw nativeFailure("socket accept failed")
@@ -179,7 +186,7 @@ pub setNonBlocking(handle ptr, enabled bool) !void:
     if enabled:
         value = 1
     ..
-    if ext_ioctlsocket(socketValue(handle), 0x8004667E, addrof value) != 0:
+    if ext_ioctlsocket(socketValue(handle), cast.i64to32(cast.utoi(0x8004667E)), addrof value) != 0:
         throw nativeFailure("socket flag update failed")
     ..
 ..
@@ -189,14 +196,14 @@ pub setReuseAddress(handle ptr, enabled bool) !void:
     if enabled:
         value = 1
     ..
-    if ext_setsockopt(socketValue(handle), 0xFFFF, 4, addrof value, cast.u64to32(sizeof i32)) != 0:
+    if ext_setsockopt(socketValue(handle), 0xFFFF, 4, addrof value, cast.i64to32(cast.utoi(sizeof i32))) != 0:
         throw nativeFailure("socket option update failed")
     ..
 ..
 
 pub localEndpoint(handle ptr) !address.Endpoint:
     storage SockAddrStorage
-    length i32 = cast.u64to32(sizeof SockAddrStorage)
+    length i32 = cast.i64to32(cast.utoi(sizeof SockAddrStorage))
     if ext_getsockname(socketValue(handle), addrof storage, addrof length) != 0:
         throw nativeFailure("socket local address query failed")
     ..
@@ -205,7 +212,7 @@ pub localEndpoint(handle ptr) !address.Endpoint:
 
 pub peerEndpoint(handle ptr) !address.Endpoint:
     storage SockAddrStorage
-    length i32 = cast.u64to32(sizeof SockAddrStorage)
+    length i32 = cast.i64to32(cast.utoi(sizeof SockAddrStorage))
     if ext_getpeername(socketValue(handle), addrof storage, addrof length) != 0:
         throw nativeFailure("socket peer address query failed")
     ..
@@ -236,7 +243,7 @@ pub recvFrom(handle ptr, buffer u8[], count u64, source address.Endpoint*) !u64:
         throw errors.invalidArgument("socket receive would overflow")
     ..
     storage SockAddrStorage
-    length i32 = cast.u64to32(sizeof SockAddrStorage)
+    length i32 = cast.i64to32(cast.utoi(sizeof SockAddrStorage))
     result i32 = ext_recvfrom(socketValue(handle), slices.toPtr(buffer), try checkedLength(count), 0, addrof storage, addrof length)
     if result < 0:
         throw nativeFailure("datagram receive failed")

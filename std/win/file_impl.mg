@@ -22,7 +22,7 @@ ext ext_win32_ReadFile         ReadFile(handle win.HANDLE, buffer win.LPVOID, by
 ext ext_win32_GetStdHandle     GetStdHandle(handleNum win.DWORD) win.HANDLE
 ext ext_win32_SetFilePointerEx SetFilePointerEx(handle win.HANDLE, distance win.LONGLONG, newPosition win.LONGLONG*, moveMethod win.DWORD) win.BOOL
 ext ext_win32_GetLastError     GetLastError() win.DWORD
-ext ext_win_isatty _isatty(fd c.int) c.int
+ext ext_win_isatty             _isatty(fd c.int) c.int
 
 global cachedStdin ptr
 global cachedStdout ptr
@@ -192,7 +192,7 @@ gl_constStdoutHandle ptr
 
 writeConstStdout(impl ptr, bytes str) !u64:
    if gl_constStdoutHandle == none:
-      gl_constStdoutHandle = standardHandle(-11)
+      gl_constStdoutHandle = standardHandle(0xFFFFFFF5)
    ..
    ret try write(gl_constStdoutHandle, bytes)
 ..
@@ -241,7 +241,7 @@ Stdin impl reader.Reader(handle ptr)
 
 Stdin.readRaw(bytes u8[], count u64) !u64:
    if this.handle == none:
-      this.handle = standardHandle(-10)
+      this.handle = standardHandle(0xFFFFFFF6)
    ..
    ret try read(this.handle, bytes, count)
 ..

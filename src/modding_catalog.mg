@@ -4,6 +4,8 @@ mod modding_catalog
 # MODDING_FEATURE outputs; it inspects the final
 # executable after ThinLTO and appends the validated table without relinking.
 
+use "llvm_tools" llvm_tools
+
 use "std:fs" fs
 use "std:process" proc
 use "std:list" ls
@@ -42,9 +44,11 @@ buildAnalyzer(sourcePath str, outputPath str) !void:
     source := try fs.readFile("src/modding_catalog.cpp")
     defer source.free()
     try fs.writeFile(sourcePath, source)
-    cxxFlags := try proc.capture("llvm-config", []str("--cxxflags"))
+    llvmConfig := try llvm_tools.executable("llvm-config")
+    defer llvmConfig.free()
+    cxxFlags := try proc.capture(llvmConfig, []str("--cxxflags"))
     defer cxxFlags.free()
-    linkFlags := try proc.capture("llvm-config", []str("--ldflags", "--libs", "all", "--system-libs"))
+    linkFlags := try proc.capture(llvmConfig, []str("--ldflags", "--libs", "all", "--system-libs"))
     defer linkFlags.free()
 
     arguments := try ls.new[str](ctx.alloc, freeString)
@@ -54,7 +58,9 @@ buildAnalyzer(sourcePath str, outputPath str) !void:
     try arguments.pushRight(try strings.copy(sourcePath))
     try arguments.pushRight(try strings.copy("-o"))
     try arguments.pushRight(try strings.copy(outputPath))
-    code := try proc.exec("clang++", arguments.view())
+    clang := try llvm_tools.executable("clang++")
+    defer clang.free()
+    code := try proc.exec(clang, arguments.view())
     if code != 0:
         throw "failed to build the mod catalog analyzer"
     ..

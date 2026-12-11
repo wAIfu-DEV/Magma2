@@ -31,6 +31,11 @@ CaptureTask(
     arguments str[]
 )
 
+# Returns the absolute path of the running executable.
+pub executablePath() !$str:
+    ret try impl_process.executablePath()
+..
+
 # Starts executable with arguments. The executable becomes argv[0], so callers
 # should not repeat it in arguments. The child inherits the parent's environment
 # and standard streams.

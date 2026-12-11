@@ -264,6 +264,12 @@ appendExpr(out builder.Builder*, expression nt.Expr*, depth u64) !void:
     case nt.Expr.CompilerKnown:
         try field(out, "compiler-known")
         try field(out, value.name)
+    case nt.Expr.NumberCast:
+        try field(out, "number-cast")
+        try appendType(out, value.sourceType, 0)
+        try appendType(out, value.type, 0)
+        try field(out, nt.numberCastDirectiveName(value.kind))
+        try appendExpr(out, value.operand, depth + 1)
     case nt.Expr.InlineLLVM:
         try field(out, "inline-llvm")
         try field(out, value.operation)

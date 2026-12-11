@@ -6,6 +6,7 @@ mod link_checker
 # @author codex (GPT6 Luna) - Completion, fixes
 
 use "std:strings" strgs
+use "std:builder" builder
 use "std:path" path
 use "std:list" ls
 use "std:hash_map" hm
@@ -301,6 +302,8 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
         ret try makeNodeExpression(c, nt.Expr.Embed(path=value.path))
     case nt.Expr.CompilerKnown:
         ret try makeNodeExpression(c, nt.Expr.CompilerKnown(name=value.name, resolvedValue=value.resolvedValue))
+    case nt.Expr.NumberCast:
+        ret try makeNodeExpression(c, nt.Expr.NumberCast(type=try cloneType(c, value.type), sourceType=try cloneType(c, value.sourceType), operand=try cloneExpression(c, value.operand), kind=value.kind, operation=value.operation))
     case nt.Expr.InlineLLVM:
         arguments := nt.emptyExpressionArray()
         for i := 0 to value.args.count():
@@ -1134,7 +1137,7 @@ checkType(c Checker*, type nt.Type*, scope dclr.Scope*, allowThrow bool) !void:
                 ..
                 if allConcrete:
                     concreteType := try makeNodeType(c, nt.Type.Templated(owner=value.owner, args=concreteArgs))
-                    try enqueueSpecialization(c, ownerDecl, concreteArgs, concreteType, false)
+                    try enqueueSpecialization(c, ownerDecl, concreteArgs, concreteType, false, false)
                 ..
             ..
         else:
@@ -2304,7 +2307,7 @@ checkExpressionWithExpectedType(c Checker*, expression nt.Expr*, expectedType nt
         value.type = expectedType
         ret value.type
     else:
-        actualType := try checkExpression(c, expression, scope)
+        actualType := try checkExpressionWithResultContext(c, expression, scope, try substituteType(c, expectedType))
         ret try applyNumericContext(c, expression, expectedType, actualType)
     ..
     throw "expression could not be checked against its expected type"
@@ -2544,7 +2547,20 @@ bindTypePattern(c Checker*, pattern nt.Type*, actual nt.Type*, depth u64) !void:
     ..
 ..
 
-enqueueSpecialization(c Checker*, template dclr.Decl*, typeArgs nt.NodeArray[nt.Type*], concreteType nt.Type*, isFunction bool) !void:
+enqueueSpecialization(c Checker*, template dclr.Decl*, typeArgs nt.NodeArray[nt.Type*], concreteType nt.Type*, isFunction bool, fromCall bool) !void:
+    requestFilePath str = ""
+    requestPos := org.FilePos(line=0, column=0)
+    requestStart u64 = 0
+    requestEnd u64 = 0
+    if fromCall && c.hasCallDiagnostic:
+        requestFilePath = c.file.path
+        requestPos = c.callDiagnosticPos
+        if c.hasCallDiagnosticSpan:
+            requestStart = c.callDiagnosticStart
+            requestEnd = c.callDiagnosticEnd
+        ..
+    ..
+
     provider := try gl.files.get(template.module.path)
     for i := 0 to provider.specializations.count():
         prior := try provider.specializations.get(i)
@@ -2559,6 +2575,12 @@ enqueueSpecialization(c Checker*, template dclr.Decl*, typeArgs nt.NodeArray[nt.
             ..
         ..
         if matches:
+            if prior.requestFilePath == "" && requestFilePath != "":
+                prior.requestFilePath = requestFilePath
+                prior.requestPos = requestPos
+                prior.requestStart = requestStart
+                prior.requestEnd = requestEnd
+            ..
             ret
         ..
     ..
@@ -2607,6 +2629,10 @@ enqueueSpecialization(c Checker*, template dclr.Decl*, typeArgs nt.NodeArray[nt.
         concreteType=concreteType,
         concreteHeader=none,
         concreteBody=none,
+        requestFilePath=requestFilePath,
+        requestPos=requestPos,
+        requestStart=requestStart,
+        requestEnd=requestEnd,
         isFunction=isFunction,
         state=0,
     ).proto[nt.Node]())
@@ -3161,6 +3187,10 @@ bindMemberOwnerType(c Checker*, type nt.Type*) !void:
 ..
 
 checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
+    ret try checkExpressionWithResultContext(c, expression, scope, none)
+..
+
+checkExpressionWithResultContext(c Checker*, expression nt.Expr*, scope dclr.Scope*, expectedResult nt.Type*) !nt.Type*:
     if expression == none:
         throw "missing expression"
     ..
@@ -3363,6 +3393,19 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         ..
         valueType := try makeNodeType(c, nt.Type.CompilerKnown(name=value.name, resolvedValue=value.resolvedValue))
         ret valueType
+    case nt.Expr.NumberCast:
+        try checkType(c, value.sourceType, scope, false)
+        try checkType(c, value.type, scope, false)
+        source := try substituteType(c, value.sourceType)
+        target := try substituteType(c, value.type)
+        value.operation = try numberCastOperation(value.kind, source, target)
+        actual := try checkExpressionWithExpectedType(c, value.operand, source, scope)
+        if not (try sameType(source, actual, 0)):
+            throw "number cast operand must have the declared source type"
+        ..
+        value.sourceType = source
+        value.type = target
+        ret target
     case nt.Expr.InlineLLVM:
         try checkType(c, value.type, scope, false)
         # Inline LLVM owns its operands as directive input. Leave numeric
@@ -3443,6 +3486,9 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         value.type = resultType
         ret resultType
     case nt.Expr.VarDefAssignDestructure:
+        priorTryDepth := c.tryDepth
+        c.tryDepth = priorTryDepth + 1
+        defer c.tryDepth = priorTryDepth
         callType := try checkExpression(c, value.call, scope)
         match callType as throwing:
         case nt.Type.Throwing:
@@ -3672,14 +3718,14 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
             c.callSignaturePos = value.decl.sourcePos
             c.hasCallDiagnostic = true
             if directKind.typeParams.count() != 0:
-                value.type = try instantiateGenericCall(c, value.decl, value.args, nt.emptyTypeArray(), scope, addrof value.typeArgs)
+                value.type = try instantiateGenericCall(c, value.decl, value.args, nt.emptyTypeArray(), scope, addrof value.typeArgs, expectedResult)
             else:
                 value.type = try checkCallDecl(c, value.decl, value.args, scope)
             ..
             restoreCallDiagnostic(c, priorDiagnostic)
         case dclr.DeclKind.Struct:
             if directKind.typeParams.count() != 0:
-                value.type = try instantiateGenericCall(c, value.decl, value.args, nt.emptyTypeArray(), scope, addrof value.typeArgs)
+                value.type = try instantiateGenericCall(c, value.decl, value.args, nt.emptyTypeArray(), scope, addrof value.typeArgs, expectedResult)
             else:
                 value.type = try checkCallDecl(c, value.decl, value.args, scope)
             ..
@@ -3698,7 +3744,7 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         c.hasCallDiagnosticSpan = false
         c.callSignaturePos = value.decl.sourcePos
         c.hasCallDiagnostic = true
-        value.type = try instantiateGenericCall(c, value.decl, value.args, value.typeArgs, scope, addrof value.typeArgs)
+        value.type = try instantiateGenericCall(c, value.decl, value.args, value.typeArgs, scope, addrof value.typeArgs, expectedResult)
         value.callKind = checkedDeclarationCallKind(value.decl)
         restoreCallDiagnostic(c, priorDiagnostic)
         ret value.type
@@ -3729,7 +3775,7 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
             c.callSignaturePos = c.callSignaturePos
         ..
         c.hasCallDiagnostic = true
-        value.type = try checkIndirectCall(c, value.owner, value.args, scope, addrof value.typeArgs)
+        value.type = try checkIndirectCall(c, value.owner, value.args, scope, addrof value.typeArgs, expectedResult)
         resolution := try resolveCall(c, value.owner)
         value.callKind = resolution.kind
         value.target = resolution.target
@@ -3766,7 +3812,7 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         if declaration == none:
             throw "generic call target must name a generic function or type"
         ..
-        value.type = try instantiateGenericCall(c, declaration, value.args, value.typeArgs, scope, addrof value.typeArgs)
+        value.type = try instantiateGenericCall(c, declaration, value.args, value.typeArgs, scope, addrof value.typeArgs, expectedResult)
         resolution := try resolveCall(c, value.owner)
         value.callKind = resolution.kind
         value.target = resolution.target
@@ -3802,7 +3848,11 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         priorTryDepth := c.tryDepth
         c.tryDepth = priorTryDepth + 1
         defer c.tryDepth = priorTryDepth
-        callType := try checkExpression(c, value.call, scope)
+        callContext nt.Type* = none
+        if expectedResult != none:
+            callContext = try makeNodeType(c, nt.Type.Throwing(ofType=expectedResult))
+        ..
+        callType := try checkExpressionWithResultContext(c, value.call, scope, callContext)
         match callType as throwing:
         case nt.Type.Throwing:
             value.type = throwing.ofType
@@ -3896,6 +3946,73 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         ret c.returnType
     ..
     throw "unsupported expression"
+..
+
+# IEEE significand precision includes the implicit leading bit. The
+# largest integer requiring any of these precisions also fits its exponent range.
+floatPrecision(width u64) u64:
+    if width == 16: ret 11 ..
+    if width == 32: ret 24 ..
+    if width == 64: ret 53 ..
+    if width == 128: ret 113 ..
+    ret 0
+..
+
+safeNumberCastMessage(sourceName str, targetName str, reason str) !$str:
+    message := try builder.new()
+    defer message.free()
+    try message.appendBorrowed("cannot safely cast ")
+    try message.appendBorrowed(sourceName)
+    try message.appendBorrowed(" to ")
+    try message.appendBorrowed(targetName)
+    try message.appendBorrowed(" because ")
+    try message.appendBorrowed(reason)
+    ret try message.build()
+..
+
+numberCastOperation(kind nt.NumberCastKind, sourceType nt.Type*, targetType nt.Type*) !nt.NumberCastOperation:
+    sourceName := canonicalTypeName(sourceType, 0)
+    targetName := canonicalTypeName(targetType, 0)
+    source := numericInfoForName(sourceName)
+    target := numericInfoForName(targetName)
+    if source.width == 0 || target.width == 0:
+        throw "number cast requires concrete integer or floating-point types"
+    ..
+    if source.floating && target.integer:
+        throw "number cast from floating-point to integer is unsupported"
+    ..
+    if kind == nt.NumberCastKind.TRUNC && (not source.integer || not target.integer || source.width <= target.width):
+        throw "number truncation requires a strictly narrower integer destination"
+    ..
+    if kind == nt.NumberCastKind.EXT && (not source.integer || not target.integer || source.width >= target.width):
+        throw "number extension requires a strictly wider integer destination"
+    ..
+    if source.integer && target.floating:
+        precision := source.width
+        if not source.unsigned: precision = precision - 1 ..
+        if kind == nt.NumberCastKind.SAFE && precision > floatPrecision(target.width):
+            throw try safeNumberCastMessage(sourceName, targetName, "some values would be rounded")
+        ..
+        if source.unsigned: ret nt.NumberCastOperation.UITOFP ..
+        ret nt.NumberCastOperation.SITOFP
+    ..
+    if kind == nt.NumberCastKind.SAFE && not isImplicitNumericConversion(targetType, sourceType):
+        reason str = "some values are outside the destination type's range"
+        if source.floating:
+            reason = "some values would be rounded or overflow"
+        elif not source.unsigned && target.unsigned:
+            reason = "the destination type cannot hold negative values"
+        ..
+        throw try safeNumberCastMessage(sourceName, targetName, reason)
+    ..
+    if source.width == target.width: ret nt.NumberCastOperation.IDENTITY ..
+    if source.floating:
+        if source.width < target.width: ret nt.NumberCastOperation.FPEXT ..
+        ret nt.NumberCastOperation.FPTRUNC
+    ..
+    if source.width > target.width: ret nt.NumberCastOperation.TRUNC ..
+    if source.unsigned: ret nt.NumberCastOperation.ZEXT ..
+    ret nt.NumberCastOperation.SEXT
 ..
 
 checkInlineLLVMOperation(operation str, count u64) !void:
@@ -4055,13 +4172,16 @@ checkAssignmentTarget(c Checker*, expression nt.Expr*, scope dclr.Scope*) !void:
 ..
 
 checkCallArgsWithTypes(c Checker*, expected nt.NodeArray[nt.Type*], actual nt.NodeArray[nt.Expr*], actualTypes nt.TypePointerArray, scope dclr.Scope*) !void:
-    if expected.count() != actual.count() || actual.count() != actualTypes.count():
+    if expected.count() != actual.count() || (actualTypes.count() != 0 && actual.count() != actualTypes.count()):
         throw "call argument count does not match the function signature"
     ..
     for i := 0 to actual.count():
         expectedType := try expected.get(i)
         try checkType(c, expectedType, scope, false)
-        actualType := try actualTypes.get(i)
+        actualType nt.Type* = none
+        if actualTypes.count() != 0:
+            actualType = try actualTypes.get(i)
+        ..
         if actualType == none:
             actualType = try checkExpressionWithExpectedType(c, actual.get(i), expectedType, scope)
         ..
@@ -4085,11 +4205,16 @@ checkCallArgsWithTypes(c Checker*, expected nt.NodeArray[nt.Type*], actual nt.No
     ..
 ..
 
-expressionTypes(c Checker*, expressions nt.NodeArray[nt.Expr*], scope dclr.Scope*) !$nt.TypePointerArray:
+inferenceArgumentTypes(c Checker*, expressions nt.NodeArray[nt.Expr*], formals nt.NodeArray[nt.Type*], scope dclr.Scope*) !$nt.TypePointerArray:
     types := nt.emptyTypePointerArray()
     try types.reserve(ctx.alloc, expressions.count())
     for i := 0 to expressions.count():
         expression := try expressions.get(i)
+        if formals.count() != 0 && not (try containsUnboundTypeParameter(c, try formals.get(i), 0)):
+            # The concrete formal can contextualize this argument after inference.
+            try types.pushRight(ctx.alloc, none)
+            continue
+        ..
         match expression as value:
         case nt.Expr.Zero:
             try types.pushRight(ctx.alloc, none)
@@ -4134,8 +4259,7 @@ isContextualNumericExpression(expression nt.Expr*) bool:
 ..
 
 checkCallArgs(c Checker*, expected nt.NodeArray[nt.Type*], actual nt.NodeArray[nt.Expr*], scope dclr.Scope*) !void:
-    actualTypes := try expressionTypes(c, actual, scope)
-    try checkCallArgsWithTypes(c, expected, actual, actualTypes, scope)
+    try checkCallArgsWithTypes(c, expected, actual, nt.emptyTypePointerArray(), scope)
 ..
 
 checkArrayConstructor(c Checker*, arrayExpression nt.Expr*, arguments nt.NodeArray[nt.Expr*], scope dclr.Scope*) !nt.Type*:
@@ -4198,8 +4322,7 @@ checkArrayConstructor(c Checker*, arrayExpression nt.Expr*, arguments nt.NodeArr
             try seenIndices.pushRight(ctx.alloc, index)
             try array.resolvedIndices.pushRight(ctx.alloc, index)
         ..
-        actualTypes := try expressionTypes(c, actualExpressions, scope)
-        try checkCallArgsWithTypes(c, expected, actualExpressions, actualTypes, scope)
+        try checkCallArgs(c, expected, actualExpressions, scope)
         ret try makeSliceType(c, try substituteType(c, array.type))
     else:
         throw "array constructor requires an array type"
@@ -4317,7 +4440,6 @@ checkUnionVariantConstructorArgs(c Checker*, declaration dclr.Decl*, arguments n
             throw "constructor argument count does not match the union variant fields"
         ..
         actualExpressions := try constructorArgumentExpressions(arguments)
-        actualTypes := try expressionTypes(c, actualExpressions, scope)
         for i := 0 to arguments.count():
             argument := try arguments.get(i)
             fieldIndex := try unionVariantArgumentFieldIndex(declaration, argument, i)
@@ -4331,10 +4453,7 @@ checkUnionVariantConstructorArgs(c Checker*, declaration dclr.Decl*, arguments n
             ..
             field := try variant.fields.get(fieldIndex)
             expected := try typeOfDecl(c, field, scope)
-            actual := try actualTypes.get(i)
-            if actual == none:
-                actual = try checkExpressionWithExpectedType(c, actualExpressions.get(i), expected, scope)
-            ..
+            actual := try checkExpressionWithExpectedType(c, actualExpressions.get(i), expected, scope)
             actual = try applyNumericContext(c, actualExpressions.get(i), expected, actual)
             if not (try isCompatible(c, expected, actual)):
                 throw "union variant constructor field has an incompatible type"
@@ -4369,7 +4488,7 @@ checkStructConstructorArgsWithTypes(c Checker*, structure dclr.Decl*, arguments 
     structKind := structure.kind
     match structKind as value:
     case dclr.DeclKind.Struct:
-        if value.fields.count() != arguments.count() || arguments.count() != actualTypes.count():
+        if value.fields.count() != arguments.count() || (actualTypes.count() != 0 && arguments.count() != actualTypes.count()):
             throw "constructor argument count does not match the struct fields"
         ..
         for i := 0 to arguments.count():
@@ -4387,7 +4506,10 @@ checkStructConstructorArgsWithTypes(c Checker*, structure dclr.Decl*, arguments 
             field := try value.fields.get(fieldIndex)
             expectedType := try substituteType(c, try typeOfDecl(c, field, scope))
             argumentValue := try structArgumentValue(argument)
-            actualType := try actualTypes.get(i)
+            actualType nt.Type* = none
+            if actualTypes.count() != 0:
+                actualType = try actualTypes.get(i)
+            ..
             if actualType == none:
                 actualType = try checkExpressionWithExpectedType(c, argumentValue, expectedType, scope)
             ..
@@ -4402,9 +4524,7 @@ checkStructConstructorArgsWithTypes(c Checker*, structure dclr.Decl*, arguments 
 ..
 
 checkStructConstructorArgs(c Checker*, structure dclr.Decl*, arguments nt.NodeArray[nt.Expr*], scope dclr.Scope*) !void:
-    actualExpressions := try constructorArgumentExpressions(arguments)
-    actualTypes := try expressionTypes(c, actualExpressions, scope)
-    try checkStructConstructorArgsWithTypes(c, structure, arguments, actualTypes, scope)
+    try checkStructConstructorArgsWithTypes(c, structure, arguments, nt.emptyTypePointerArray(), scope)
 ..
 
 declArgTypes(c Checker*, arguments dclr.DeclArray, scope dclr.Scope*) !$nt.NodeArray[nt.Type*]:
@@ -4563,7 +4683,7 @@ functionInstanceType(c Checker*, declaration dclr.Decl*, args dclr.DeclArray) !$
     ..
 ..
 
-instantiateGenericCall(c Checker*, declaration dclr.Decl*, arguments nt.NodeArray[nt.Expr*], explicitTypes nt.NodeArray[nt.Type*], scope dclr.Scope*, typeArgsOut nt.NodeArray[nt.Type*]*) !nt.Type*:
+instantiateGenericCall(c Checker*, declaration dclr.Decl*, arguments nt.NodeArray[nt.Expr*], explicitTypes nt.NodeArray[nt.Type*], scope dclr.Scope*, typeArgsOut nt.NodeArray[nt.Type*]*, expectedResult nt.Type*) !nt.Type*:
     c.callSignaturePos = declaration.sourcePos
     c.callSignatureFile = try gl.files.get(declaration.module.path)
     parameters := try genericParams(declaration)
@@ -4574,29 +4694,36 @@ instantiateGenericCall(c Checker*, declaration dclr.Decl*, arguments nt.NodeArra
     defer restoreBindingCount(c, baseCount)
 
     actualExpressions := arguments
+    inferenceFormals := nt.emptyTypeArray()
+    actualTypes := nt.emptyTypePointerArray()
     match declaration.kind as callable:
     case dclr.DeclKind.Function:
         if callable.args.count() != arguments.count():
             throw "call argument count does not match the function signature"
+        ..
+        if explicitTypes.count() == 0:
+            inferenceFormals = try declArgTypes(c, callable.args, scope)
         ..
     case dclr.DeclKind.Struct:
         if callable.fields.count() != arguments.count():
             throw "constructor argument count does not match the struct fields"
         ..
         actualExpressions = try constructorArgumentExpressions(arguments)
+        if explicitTypes.count() != 0:
+            actualTypes = try inferenceArgumentTypes(c, actualExpressions, inferenceFormals, scope)
+        ..
     else:
         throw "declaration is not a generic function or struct"
     ..
-    actualTypes := try expressionTypes(c, actualExpressions, scope)
 
     if explicitTypes.count() != 0:
         try bindExplicitTypeArgs(c, parameters, explicitTypes, scope)
     else:
+        actualTypes = try inferenceArgumentTypes(c, actualExpressions, inferenceFormals, scope)
         match declaration.kind as callable:
         case dclr.DeclKind.Function:
             for i := 0 to arguments.count():
-                formal := try callable.args.get(i)
-                formalType := try typeOfDecl(c, formal, scope)
+                formalType := try inferenceFormals.get(i)
                 actualType := try actualTypes.get(i)
                 if actualType != none:
                     try bindTypePattern(c, formalType, actualType, 0)
@@ -4615,6 +4742,20 @@ instantiateGenericCall(c Checker*, declaration dclr.Decl*, arguments nt.NodeArra
         else:
             throw "declaration is not a generic function or struct"
         ..
+        if expectedResult != none && not isAnyIntegerType(expectedResult) && not isAnyFloatType(expectedResult) && not (try containsUnboundTypeParameter(c, expectedResult, 0)):
+            match declaration.kind as callable:
+            case dclr.DeclKind.Function:
+                # Substitute argument-derived bindings before matching the result.
+                # The expected type only supplies parameters still unbound.
+                resultPattern := try substituteType(c, callable.returnType)
+                resultContext := try canonicalType(expectedResult, 0)
+                if c.tryDepth != 0 && isThrowingType(resultPattern) && not isThrowingType(resultContext):
+                    resultContext = try makeNodeType(c, nt.Type.Throwing(ofType=resultContext))
+                ..
+                try bindTypePattern(c, resultPattern, resultContext, 0)
+            else:
+            ..
+        ..
     ..
 
     instanceArgs := try concreteTypeArgs(c, parameters)
@@ -4631,16 +4772,20 @@ instantiateGenericCall(c Checker*, declaration dclr.Decl*, arguments nt.NodeArra
             formalType := try substituteType(c, try typeOfDecl(c, formal, scope))
             try formalTypes.pushRight(ctx.alloc, formalType)
         ..
-        try checkCallArgsWithTypes(c, formalTypes, arguments, actualTypes, scope)
         concreteType := try functionInstanceType(c, declaration, kind.args)
         allConcrete := true
         for i := 0 to instanceArgs.count():
             allConcrete = allConcrete && not (try containsUnboundTypeParameter(c, instanceArgs.get(i), 0))
         ..
-        if allConcrete:
-            try enqueueSpecialization(c, declaration, instanceArgs, concreteType, true)
-        ..
         result := try substituteType(c, kind.returnType)
+
+        # The arguments belong to the caller. Nested calls may specialize the
+        # same declaration with different type arguments.
+        restoreBindingCount(c, baseCount)
+        try checkCallArgsWithTypes(c, formalTypes, arguments, actualTypes, scope)
+        if allConcrete:
+            try enqueueSpecialization(c, declaration, instanceArgs, concreteType, true, true)
+        ..
         ret result
     case dclr.DeclKind.Struct:
         try checkStructConstructorArgsWithTypes(c, declaration, arguments, actualTypes, scope)
@@ -4650,7 +4795,7 @@ instantiateGenericCall(c Checker*, declaration dclr.Decl*, arguments nt.NodeArra
             allConcrete = allConcrete && not (try containsUnboundTypeParameter(c, instanceArgs.get(i), 0))
         ..
         if allConcrete:
-            try enqueueSpecialization(c, declaration, instanceArgs, concreteType, false)
+            try enqueueSpecialization(c, declaration, instanceArgs, concreteType, false, false)
         ..
         ret concreteType
     else:
@@ -4680,7 +4825,7 @@ instantiateGenericReference(c Checker*, declaration dclr.Decl*, explicitTypes nt
             allConcrete = allConcrete && not (try containsUnboundTypeParameter(c, instanceArgs.get(i), 0))
         ..
         if allConcrete:
-            try enqueueSpecialization(c, declaration, instanceArgs, concreteType, true)
+            try enqueueSpecialization(c, declaration, instanceArgs, concreteType, true, false)
         ..
         ret concreteType
     case dclr.DeclKind.Struct:
@@ -4690,7 +4835,7 @@ instantiateGenericReference(c Checker*, declaration dclr.Decl*, explicitTypes nt
             allConcrete = allConcrete && not (try containsUnboundTypeParameter(c, instanceArgs.get(i), 0))
         ..
         if allConcrete:
-            try enqueueSpecialization(c, declaration, instanceArgs, concreteType, false)
+            try enqueueSpecialization(c, declaration, instanceArgs, concreteType, false, false)
         ..
         ret concreteType
     else:
@@ -4965,7 +5110,7 @@ checkProtoViewCall(c Checker*, owner nt.Expr*, arguments nt.NodeArray[nt.Expr*],
     ret targetType
 ..
 
-checkIndirectCall(c Checker*, owner nt.Expr*, arguments nt.NodeArray[nt.Expr*], scope dclr.Scope*, typeArgsOut nt.NodeArray[nt.Type*]*) !nt.Type*:
+checkIndirectCall(c Checker*, owner nt.Expr*, arguments nt.NodeArray[nt.Expr*], scope dclr.Scope*, typeArgsOut nt.NodeArray[nt.Type*]*, expectedResult nt.Type*) !nt.Type*:
     if protoViewOperation(owner) != "":
         ret try checkProtoViewCall(c, owner, arguments, nt.emptyTypeArray(), scope)
     ..
@@ -4981,12 +5126,12 @@ checkIndirectCall(c Checker*, owner nt.Expr*, arguments nt.NodeArray[nt.Expr*], 
             match directOwner.decl.kind as directKind:
             case dclr.DeclKind.Function:
                 if directKind.typeParams.count() != 0:
-                    ret try instantiateGenericCall(c, directOwner.decl, arguments, nt.emptyTypeArray(), scope, typeArgsOut)
+                    ret try instantiateGenericCall(c, directOwner.decl, arguments, nt.emptyTypeArray(), scope, typeArgsOut, expectedResult)
                 ..
                 ret try checkCallDecl(c, directOwner.decl, arguments, scope)
             case dclr.DeclKind.Struct:
                 if directKind.typeParams.count() != 0:
-                    ret try instantiateGenericCall(c, directOwner.decl, arguments, nt.emptyTypeArray(), scope, typeArgsOut)
+                    ret try instantiateGenericCall(c, directOwner.decl, arguments, nt.emptyTypeArray(), scope, typeArgsOut, expectedResult)
                 ..
                 ret try checkCallDecl(c, directOwner.decl, arguments, scope)
             else:
@@ -5009,14 +5154,14 @@ checkIndirectCall(c Checker*, owner nt.Expr*, arguments nt.NodeArray[nt.Expr*], 
                             receiverType := try checkExpression(c, directOwner.owner, scope)
                             try bindMemberOwnerType(c, receiverType)
                         ..
-                        result := try instantiateGenericCall(c, directMember.decl, arguments, nt.emptyTypeArray(), scope, typeArgsOut)
+                        result := try instantiateGenericCall(c, directMember.decl, arguments, nt.emptyTypeArray(), scope, typeArgsOut, expectedResult)
                         restoreBindingCount(c, baseCount)
                         ret result
                     ..
                     ownerType = ownerType
                 case dclr.DeclKind.Struct:
                     if memberKind.typeParams.count() != 0:
-                        ret try instantiateGenericCall(c, directMember.decl, arguments, nt.emptyTypeArray(), scope, typeArgsOut)
+                        ret try instantiateGenericCall(c, directMember.decl, arguments, nt.emptyTypeArray(), scope, typeArgsOut, expectedResult)
                     ..
                     ret try checkCallDecl(c, directMember.decl, arguments, scope)
                 case dclr.DeclKind.UnionVariant:
@@ -6254,7 +6399,7 @@ globalDeclaration(c Checker*, statement nt.GlobalStmt*) !dclr.Decl*:
     ..
 ..
 
-recordCheckFailure(c Checker*, failure error, declaration dclr.Decl*) !void:
+recordCheckFailure(c Checker*, failure error, declaration dclr.Decl*, specialization nt.Specialization*) !void:
     # Semantic failures are opaque compiler failures today. Preserve unexpected
     # runtime and allocation errors as fatal, while accumulating checker errors.
     if failure.code() != errs.ERR_FAIL:
@@ -6310,9 +6455,20 @@ recordCheckFailure(c Checker*, failure error, declaration dclr.Decl*) !void:
         sourceStart = c.callDiagnosticStart
         sourceEnd = c.callDiagnosticEnd
     ..
+    diagnosticFile := c.file
+    if specialization != none && specialization.requestFilePath != "":
+        diagnosticFile = try gl.files.get(specialization.requestFilePath)
+        relatedFile = c.file
+        relatedPos = specialization.template.sourcePos
+        position = specialization.requestPos
+        sourceStart = specialization.requestStart
+        sourceEnd = specialization.requestEnd
+        hasSourceSpan = sourceEnd > sourceStart
+        spanLength = 0
+    ..
     try c.errors.pushRight(comperr.CompErr(
-        file=c.file,
-        org=org.Origin(filePath=c.file.path, position=position),
+        file=diagnosticFile,
+        org=org.Origin(filePath=diagnosticFile.path, position=position),
         spanLength=spanLength,
         hasSourceSpan=hasSourceSpan,
         sourceStart=sourceStart,
@@ -6355,7 +6511,7 @@ checkRoot(c Checker*, root nt.Root*) !void:
                 else:
                 ..
             ..
-            try recordCheckFailure(c, failure, declaration)
+            try recordCheckFailure(c, failure, declaration, none)
         ..
     ..
 ..
@@ -6483,7 +6639,7 @@ pub runGraph(files fctx.FileArray) !error:
             checker.returnType = none
             checker.loopDepth = 0
             checker.deferDepth = 0
-            try recordCheckFailure(addrof checker, failure, specialization.template)
+            try recordCheckFailure(addrof checker, failure, specialization.template, specialization)
         ..
     ..
     if checker.errors.count() != 0:

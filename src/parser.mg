@@ -1057,6 +1057,31 @@ parseJsonArray(p Parser*) !nt.Expr*:
     ret result
 ..
 
+parseNumberCast(p Parser*, directive tkt.Token) !nt.Expr*:
+    kind := nt.NumberCastKind.LOSSY
+    if directive.repr == "cast_number_safe": kind = nt.NumberCastKind.SAFE ..
+    if directive.repr == "cast_number_trunc": kind = nt.NumberCastKind.TRUNC ..
+    if directive.repr == "cast_number_ext": kind = nt.NumberCastKind.EXT ..
+
+    syntax := "expected: @cast_number_*(SourceType, DestinationType, value)"
+    p.consume()
+    try ensureKwType(p, try p.peek(), tkt.KwType.PAREN_OP, "expected '(' after number cast directive", syntax)
+    p.consume()
+    sourceType := try parseType(p)
+    try ensureKwType(p, try p.peek(), tkt.KwType.COMMA, "expected comma after source type", syntax)
+    p.consume()
+    targetType := try parseType(p)
+    try ensureKwType(p, try p.peek(), tkt.KwType.COMMA, "expected comma after destination type", syntax)
+    p.consume()
+    p.memberContinuationForbiddenDepth = p.memberContinuationForbiddenDepth + 1
+    operand := try parseExpression(p, 0)
+    p.memberContinuationForbiddenDepth = p.memberContinuationForbiddenDepth - 1
+    try ensureKwType(p, try p.peek(), tkt.KwType.PAREN_CL, "expected ')' after number cast operand", syntax)
+    p.consume()
+
+    ret try makeExpr(p, nt.Expr.NumberCast(type=targetType, sourceType=sourceType, operand=operand, kind=kind, operation=nt.NumberCastOperation.UNRESOLVED))
+..
+
 parseExprPrefix(p Parser*) !nt.Expr*:
     t := try p.peek()
 
@@ -1095,6 +1120,10 @@ parseExprPrefix(p Parser*) !nt.Expr*:
         directive := try p.peek()
         if directive.type != tkt.TkType.NAME && directive.kwType != tkt.KwType.LLVM:
             try errorFatal(p, "UNEXPECTED_TOK", "expected compiler directive after '@'", "expected: @llvm(...) or @embed(\"path\")", directive.pos)
+        ..
+
+        if directive.repr == "cast_number_lossy" || directive.repr == "cast_number_safe" || directive.repr == "cast_number_trunc" || directive.repr == "cast_number_ext":
+            ret try parseNumberCast(p, directive)
         ..
 
         if directive.repr == "llvm":

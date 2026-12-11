@@ -1,5 +1,9 @@
 magma
+magma-*
 out
 out.ll
 build
 .magma/
+tools/
+TODO.md
+bin/

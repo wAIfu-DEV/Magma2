@@ -11,6 +11,12 @@ use "std:cast" as cast
 use "std:checked" as checked
 use "std:builder" as builder
 
+use "std:unix/fs_impl" as fs
+
+pub executablePath() !$str:
+    ret try fs.canonicalize("/proc/self/exe")
+..
+
 ext ext_unix_fork fork() c.int
 ext ext_unix_execvp execvp(file u8*, arguments ptr) c.int
 ext ext_unix_execve execve(file u8*, arguments ptr, environment ptr) c.int

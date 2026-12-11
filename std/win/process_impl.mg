@@ -15,6 +15,22 @@ use "std:checked" as checked
 use "std:utf16" as utf16
 use "std:builder" as builder
 
+ext ext_win32_GetModuleFileNameW GetModuleFileNameW(moduleHandle win.HANDLE, buffer win.LPWSTR, size win.DWORD) win.DWORD
+
+pub executablePath() !$str:
+    capacity u32 = 32768
+    buffer := try ctx.alloc.allocT[u16](cast.u32to64(capacity))
+    defer ctx.alloc.free(buffer)
+    written := ext_win32_GetModuleFileNameW(none, buffer, capacity)
+    if written == 0:
+        throw errors.native(ext_win32_GetLastError(), "GetModuleFileNameW failed")
+    ..
+    if written >= capacity:
+        throw errors.failure("executable path exceeds the Windows path limit")
+    ..
+    ret try utf8.utf16to8(slices.fromPtr(buffer, cast.u32to64(written)))
+..
+
 ext ext_win32_CreateProcessW CreateProcessW(applicationName win.LPCWSTR, commandLineValue win.LPWSTR, processAttributes win.LPVOID, threadAttributes win.LPVOID, inheritHandles win.BOOL, creationFlags win.DWORD, environment win.LPVOID, currentDirectory win.LPCWSTR, startupInfo win.LPVOID, processInformation win.LPVOID) win.BOOL
 ext ext_win32_WaitForSingleObject WaitForSingleObject(handle win.HANDLE, milliseconds win.DWORD) win.DWORD
 ext ext_win32_GetExitCodeProcess GetExitCodeProcess(handle win.HANDLE, exitCode win.DWORD*) win.BOOL

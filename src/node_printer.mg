@@ -402,6 +402,11 @@ printExpr(expression nt.Expr*, level u64) !void:
         try writeNamedLine(level, "Expression.Embed ", value.path)
     case nt.Expr.CompilerKnown:
         try writeNamedLine(level, "Expression.CompilerKnown ", value.name)
+    case nt.Expr.NumberCast:
+        try writeNamedLine(level, "Expression.NumberCast ", nt.numberCastDirectiveName(value.kind))
+        try printType(value.sourceType, level + 1)
+        try printType(value.type, level + 1)
+        try printExpr(value.operand, level + 1)
     case nt.Expr.InlineLLVM:
         try writeNamedLine(level, "Expression.InlineLLVM ", value.operation)
         for i := 0 to value.args.count():

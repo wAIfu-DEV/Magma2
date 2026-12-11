@@ -919,6 +919,8 @@ ReflectionEmission(
     seen hm.HashMap[bool]*
 )
 
+DestructureErrorTarget(errorSlot str, endLabel str)
+
 LoweringState(
     reflection ReflectionEmission*
     output builder.Builder*
@@ -941,6 +943,7 @@ LoweringState(
     genericTypeArgs nt.NodeArray[nt.Type*]
     genericTypeParams dclr.DeclArray
     tryContextDepth u64
+    destructureErrorTarget DestructureErrorTarget*
     tracePushSymbol str
     traceFunction str
     traceFile str
@@ -1355,6 +1358,8 @@ expressionType(expression nt.Expr*) !nt.Type*:
         ret value.type
     case nt.Expr.Array:
         if value.type == none: throw "array expression has no checked type in LLVM lowering" ..
+        ret value.type
+    case nt.Expr.NumberCast:
         ret value.type
     case nt.Expr.InlineLLVM:
         if value.type == none: throw "inline LLVM expression has no checked type in LLVM lowering" ..
@@ -2590,8 +2595,6 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         if not isThrowingType(callType):
             throw "throwing-call destructure does not contain a throwing result"
         ..
-        aggregate := try emitExpr(state, value.call)
-        defer aggregate.free()
         innerType := try throwingValueType(callType)
         loweredInnerType := try typeName(innerType)
         defer loweredInnerType.free()
@@ -2633,6 +2636,9 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         try state.output.appendBorrowed(" zeroinitializer, ptr %slot")
         try state.output.appendCopy(errorSlot)
         try state.output.appendBorrowed("\n")
+        aggregate := try emitDestructureCall(state, value.call, errorSlot, endLabel)
+        defer aggregate.free()
+
         try state.output.appendBorrowed("  %v")
         try state.output.appendCopy(errorValueId)
         try state.output.appendBorrowed(" = extractvalue ")
@@ -2762,6 +2768,17 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         else:
             throw "unsupported generic function value"
         ..
+    case nt.Expr.NumberCast:
+        operand := try emitExpr(state, value.operand)
+        if value.operation == nt.NumberCastOperation.IDENTITY:
+            ret move operand
+        ..
+        defer operand.free()
+        source := try loweredTypeName(state, value.sourceType)
+        defer source.free()
+        target := try loweredTypeName(state, value.type)
+        defer target.free()
+        ret try emitConversion(state, try nt.numberCastOpcode(value.operation), source, operand, target)
     case nt.Expr.InlineLLVM:
         ret try emitInlineLLVM(state, value.operation, value.type, value.args)
     case nt.Expr.Embed:
@@ -2858,7 +2875,7 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         try invalidateAutomaticDestruction(state, value.operand)
         ret move moved
     case nt.Expr.Try:
-        lowered := try emitTry(state, value.call, "")
+        lowered := try emitExplicitTry(state, value.call, "")
         ret move lowered
     case nt.Expr.Binary:
         ret try emitBinary(state, value.type, value.op, value.left, value.right, value.protoEquality, value.stringEquality, value.floatingPoint, value.unsignedOperation)
@@ -5373,6 +5390,27 @@ emitTryBranch(state LoweringState*, call nt.Expr*, errorValue ErrorOperand) !voi
     try state.output.appendBorrowed("\ntry_failed_")
     try state.output.appendUint(branchId)
     try state.output.appendBorrowed(":\n")
+    target := state.destructureErrorTarget
+    if target != none:
+        try state.output.appendBorrowed("  store %type.error ")
+        try appendErrorOperand(state.output, errorValue)
+        try state.output.appendBorrowed(", ptr %slot")
+        try state.output.appendCopy(target.errorSlot)
+        try state.output.appendBorrowed("\n  br label %")
+        try state.output.appendCopy(target.endLabel)
+        try state.output.appendBorrowed("\n")
+    else:
+        try emitTryFunctionExit(state, call, errorValue)
+    ..
+    try state.output.appendBorrowed("try_success_")
+    try state.output.appendUint(branchId)
+    try state.output.appendBorrowed(":\n")
+    buffer := [20]u8
+    digits := try strconv.formatUintInto(branchId, slices.fromPtr(addrof buffer[0], 20))
+    state.currentBlock = try strings.concat("try_success_", digits)
+..
+
+emitTryFunctionExit(state LoweringState*, call nt.Expr*, errorValue ErrorOperand) !void:
     activeDefers := state.deferFrame
     snapshot := activeDefers
     loop snapshot != none:
@@ -5392,12 +5430,25 @@ emitTryBranch(state LoweringState*, call nt.Expr*, errorValue ErrorOperand) !voi
         snapshot = snapshot.parent
     ..
     state.deferFrame = activeDefers
-    try state.output.appendBorrowed("try_success_")
-    try state.output.appendUint(branchId)
-    try state.output.appendBorrowed(":\n")
-    buffer := [20]u8
-    digits := try strconv.formatUintInto(branchId, slices.fromPtr(addrof buffer[0], 20))
-    state.currentBlock = try strings.concat("try_success_", digits)
+..
+
+emitDestructureCall(state LoweringState*, call nt.Expr*, errorSlot str, endLabel str) !$str:
+    target := DestructureErrorTarget(errorSlot=errorSlot, endLabel=endLabel)
+    previousTarget := state.destructureErrorTarget
+    state.destructureErrorTarget = addrof target
+    state.tryContextDepth = state.tryContextDepth + 1
+    defer:
+        state.tryContextDepth = state.tryContextDepth - 1
+        state.destructureErrorTarget = previousTarget
+    ..
+    ret try emitExpr(state, call)
+..
+
+emitExplicitTry(state LoweringState*, call nt.Expr*, resultDestination str) !$str:
+    previousTarget := state.destructureErrorTarget
+    state.destructureErrorTarget = none
+    defer state.destructureErrorTarget = previousTarget
+    ret try emitTry(state, call, resultDestination)
 ..
 
 emitTry(state LoweringState*, call nt.Expr*, resultDestination str) !$str:
@@ -6025,6 +6076,10 @@ convertCallArgument(state LoweringState*, value str, source nt.Type*, target nt.
     else:
         ret ""
     ..
+    ret try emitConversion(state, opcode, sourceName, value, targetName)
+..
+
+emitConversion(state LoweringState*, opcode str, sourceName str, value str, targetName str) !$str:
     id := state.nextValue
     state.nextValue = state.nextValue + 1
     try state.output.appendBorrowed("  %v")
@@ -6062,20 +6117,7 @@ convertIntegerValue(state LoweringState*, value str, source nt.Type*, target nt.
     else:
         opcode = "sext"
     ..
-    id := state.nextValue
-    state.nextValue = state.nextValue + 1
-    try state.output.appendBorrowed("  %v")
-    try state.output.appendUint(id)
-    try state.output.appendBorrowed(" = ")
-    try state.output.appendCopy(opcode)
-    try state.output.appendBorrowed(" ")
-    try state.output.appendCopy(sourceName)
-    try state.output.appendBorrowed(" ")
-    try state.output.appendCopy(value)
-    try state.output.appendBorrowed(" to ")
-    try state.output.appendCopy(targetName)
-    try state.output.appendBorrowed("\n")
-    ret try ownedValueOperand(id)
+    ret try emitConversion(state, opcode, sourceName, value, targetName)
 ..
 
 coerceIntegerValue(state LoweringState*, value str, source nt.Type*, target nt.Type*) !$str:
@@ -6121,7 +6163,7 @@ lowerReturnValue(state LoweringState*, expression nt.Expr*) !$str:
         ret try strings.alloc(0)
     ..
     if try canForwardThrowingStructReturn(state, expression):
-        forwarded := try emitTry(state, forwardedTryCall(expression), "%result.out")
+        forwarded := try emitExplicitTry(state, forwardedTryCall(expression), "%result.out")
         forwarded.free()
         ret try strings.alloc(0)
     ..
@@ -7175,7 +7217,7 @@ emitFunction(out builder.Builder*, reflection ReflectionEmission*, declaration d
     defer traceGlobals.free()
     bodyOutput := try builder.newDirect()
     defer bodyOutput.free()
-    state := LoweringState(reflection=reflection, output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, functionArguments=functionArgumentDeclarations(declaration), hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock="entry", matchBindings=none, genericTypeArgs=nt.emptyTypeArray(), genericTypeParams=dclr.emptyDeclArray(), tryContextDepth=0, tracePushSymbol=tracePushSymbol, traceFunction=traceFunction, traceFile=declaration.module.path, traceNamespaceHash=traceNamespaceHash, traceGlobals=addrof traceGlobals, nextTraceSite=0)
+    state := LoweringState(reflection=reflection, output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, functionArguments=functionArgumentDeclarations(declaration), hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock="entry", matchBindings=none, genericTypeArgs=nt.emptyTypeArray(), genericTypeParams=dclr.emptyDeclArray(), tryContextDepth=0, destructureErrorTarget=none, tracePushSymbol=tracePushSymbol, traceFunction=traceFunction, traceFile=declaration.module.path, traceNamespaceHash=traceNamespaceHash, traceGlobals=addrof traceGlobals, nextTraceSite=0)
     loopSlots := try newLoopSlotList()
     defer loopSlots.free()
     try emitForLoopIndexAllocas(addrof state, body, addrof loopSlots)
@@ -7372,7 +7414,7 @@ emitSpecializedFunction(out builder.Builder*, reflection ReflectionEmission*, sp
         ..
         bodyOutput := try builder.newDirect()
         defer bodyOutput.free()
-        state := LoweringState(reflection=reflection, output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=signature.returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, functionArguments=functionArgumentDeclarations(specialization.template), hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock="entry", matchBindings=none, genericTypeArgs=specialization.typeArgs, genericTypeParams=try specializationParameters(specialization), tryContextDepth=0, tracePushSymbol=tracePushSymbol, traceFunction=traceFunction, traceFile=specialization.template.module.path, traceNamespaceHash=traceNamespaceHash, traceGlobals=addrof traceGlobals, nextTraceSite=0)
+        state := LoweringState(reflection=reflection, output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=signature.returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, functionArguments=functionArgumentDeclarations(specialization.template), hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock="entry", matchBindings=none, genericTypeArgs=specialization.typeArgs, genericTypeParams=try specializationParameters(specialization), tryContextDepth=0, destructureErrorTarget=none, tracePushSymbol=tracePushSymbol, traceFunction=traceFunction, traceFile=specialization.template.module.path, traceNamespaceHash=traceNamespaceHash, traceGlobals=addrof traceGlobals, nextTraceSite=0)
         loopSlots := try newLoopSlotList()
         defer loopSlots.free()
         try emitForLoopIndexAllocas(addrof state, specialization.concreteBody, addrof loopSlots)
@@ -8448,22 +8490,6 @@ appendMainArgumentsHelper(out builder.Builder*) !void:
     try out.appendBorrowed("define internal %type.slice @magma.argsToSlice(i32 %argc, ptr %argv, ptr %buffer) {\nentry:\n  %count = sext i32 %argc to i64\n  br label %loop\nloop:\n  %index = phi i64 [ 0, %entry ], [ %next, %body ]\n  %done = icmp eq i64 %index, %count\n  br i1 %done, label %finish, label %body\nbody:\n  %arg.slot = getelementptr ptr, ptr %argv, i64 %index\n  %arg = load ptr, ptr %arg.slot\n  %length = call i64 @strlen(ptr %arg)\n  %str0 = insertvalue %type.str zeroinitializer, ptr %arg, 0\n  %str1 = insertvalue %type.str %str0, i64 %length, 1\n  %str.slot = getelementptr %type.str, ptr %buffer, i64 %index\n  store %type.str %str1, ptr %str.slot\n  %next = add i64 %index, 1\n  br label %loop\nfinish:\n  %slice0 = insertvalue %type.slice zeroinitializer, ptr %buffer, 0\n  %slice1 = insertvalue %type.slice %slice0, i64 %count, 1\n  ret %type.slice %slice1\n}\n")
 ..
 
-mainTargetIsWindows() bool:
-    target := gl.targetTriple
-    if target.__byteCount < 7:
-        ret false
-    ..
-    targetData u8* = target.__data
-    unsafe:
-        for i u64 = 0 to target.__byteCount - 6:
-            if targetData[i] == 119 && targetData[i + 1] == 105 && targetData[i + 2] == 110 && targetData[i + 3] == 100 && targetData[i + 4] == 111 && targetData[i + 5] == 119 && targetData[i + 6] == 115:
-                ret true
-            ..
-        ..
-    ..
-    ret false
-..
-
 appendWindowsArgumentsHelper(out builder.Builder*) !void:
     try out.appendBorrowed("declare dllimport ptr @GetProcessHeap()\ndeclare dllimport ptr @HeapAlloc(ptr, i32, i64)\ndeclare dllimport i32 @HeapFree(ptr, i32, ptr)\ndeclare dllimport i32 @SetConsoleOutputCP(i32)\ndeclare dllimport i32 @WideCharToMultiByte(i32, i32, ptr, i32, ptr, i32, ptr, ptr)\n")
     try out.appendBorrowed("define internal i1 @magma.argsFromUtf16(i32 %argc, ptr %argv, ptr %buf) {\nentry:\n  %heap = call ptr @GetProcessHeap()\n  %argc64 = sext i32 %argc to i64\n  br label %loop\nloop:\n  %i = phi i64 [ 0, %entry ], [ %next, %store ]\n  %done = icmp eq i64 %i, %argc64\n  br i1 %done, label %success, label %convert\nconvert:\n  %arg.slot = getelementptr ptr, ptr %argv, i64 %i\n  %wide = load ptr, ptr %arg.slot\n  %size = call i32 @WideCharToMultiByte(i32 65001, i32 128, ptr %wide, i32 -1, ptr null, i32 0, ptr null, ptr null)\n  %size.ok = icmp sgt i32 %size, 0\n  br i1 %size.ok, label %allocate, label %fail\nallocate:\n  %size64 = zext i32 %size to i64\n  %bytes = call ptr @HeapAlloc(ptr %heap, i32 0, i64 %size64)\n  %allocated = icmp ne ptr %bytes, null\n  br i1 %allocated, label %encode, label %fail\nencode:\n  %written = call i32 @WideCharToMultiByte(i32 65001, i32 128, ptr %wide, i32 -1, ptr %bytes, i32 %size, ptr null, ptr null)\n  %encoded = icmp eq i32 %written, %size\n  br i1 %encoded, label %store, label %free.current\nfree.current:\n  call i32 @HeapFree(ptr %heap, i32 0, ptr %bytes)\n  br label %fail\nstore:\n  %length32 = sub i32 %size, 1\n  %length = zext i32 %length32 to i64\n  %elem = getelementptr %type.str, ptr %buf, i64 %i\n  %str0 = insertvalue %type.str zeroinitializer, ptr %bytes, 0\n  %str1 = insertvalue %type.str %str0, i64 %length, 1\n  store %type.str %str1, ptr %elem\n  %next = add i64 %i, 1\n  br label %loop\nfail:\n  br label %cleanup\ncleanup:\n  %j = phi i64 [ 0, %fail ], [ %j.next, %cleanup.body ]\n  %cleaned = icmp eq i64 %j, %i\n  br i1 %cleaned, label %failure, label %cleanup.body\ncleanup.body:\n  %old.elem = getelementptr %type.str, ptr %buf, i64 %j\n  %old = load %type.str, ptr %old.elem\n  %old.bytes = extractvalue %type.str %old, 0\n  call i32 @HeapFree(ptr %heap, i32 0, ptr %old.bytes)\n  %j.next = add i64 %j, 1\n  br label %cleanup\nfailure:\n  ret i1 false\nsuccess:\n  ret i1 true\n}\n")
@@ -8492,7 +8518,7 @@ appendMainEntryPoint(out builder.Builder*, file fctx.FileCtx*, entry dclr.Decl*)
     if entryArgs.count() > 1:
         throw "main entry point accepts at most one str[] argument"
     ..
-    windowsTarget := mainTargetIsWindows()
+    windowsTarget := platform.isWindows()
     if windowsTarget:
         try appendWindowsArgumentsHelper(out)
     ..

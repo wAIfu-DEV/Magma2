@@ -3,6 +3,8 @@ mod tool_versions
 # Probe for llvm tooling versions, used for cache fingerprinting
 # @author codex (GPT6 Luna)
 
+use "llvm_tools" llvm_tools
+
 use "std:process" proc
 use "std:strings" strings
 use "std:errors" errors
@@ -21,13 +23,27 @@ destr ToolVersions.free() void:
     this.clangVersionText.free()
 ..
 
+captureToolVersion(executable str, launchMessage str) !$str:
+    tool := try llvm_tools.executable(executable)
+    defer tool.free()
+    output, captureError := proc.capture(tool, []str("--version"))
+    onerror output.free()
+    if errors.isNative(captureError):
+        throw errors.native(errors.nativeCode(captureError), launchMessage)
+    ..
+    if captureError.code() != 0:
+        throw captureError
+    ..
+    ret move output
+..
+
 runToolVersionProbe(task bool*) !$str:
     task = task
-    llvmOutput := try proc.capture("llvm-as", []str("--version"))
+    llvmOutput := try captureToolVersion("llvm-as", "could not run llvm-as --version; check the LLVM tools on PATH")
     defer llvmOutput.free()
-    optOutput := try proc.capture("opt", []str("--version"))
+    optOutput := try captureToolVersion("opt", "could not run opt --version; check the LLVM tools on PATH")
     defer optOutput.free()
-    clangOutput := try proc.capture("clang", []str("--version"))
+    clangOutput := try captureToolVersion("clang", "could not run clang --version; check the LLVM tools on PATH")
     defer clangOutput.free()
     separator := "\n--MAGMA-TOOL-VERSION--\n"
     llvmAndSeparator := try strings.concat(llvmOutput, separator)

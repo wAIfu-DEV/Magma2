@@ -10,7 +10,7 @@ use "std:net/address" as address
 use "std:net/byte_order" as byte_order
 use "std:win/net/runtime" as runtime
 
-SockAddrIn(family u16, port u16, addr u32, zero u64)
+SockAddrIn(family u16, port u16, addr u32, reserved0 u64)
 SockAddrIn6(family u16, port u16, flowInfo u32, addr0 u32, addr1 u32, addr2 u32, addr3 u32, scopeId u32)
 AddrInfo(flags i32, family i32, kind i32, protocol i32, addrLength u64, canonicalName u8*, addr ptr, next AddrInfo*)
 WsaData(part0 u128, part1 u128, part2 u128, part3 u128, part4 u128, part5 u128, part6 u128, part7 u128, part8 u128, part9 u128, part10 u128, part11 u128, part12 u128, part13 u128, part14 u128, part15 u128, part16 u128, part17 u128, part18 u128, part19 u128, part20 u128, part21 u128, part22 u128, part23 u128, part24 u128, part25 u128, part26 u128, part27 u128, part28 u128, part29 u128, part30 u128, part31 u128)

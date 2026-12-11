@@ -1,6 +1,7 @@
 mod random_impl_win
 
 use "std:c" as c
+use "std:cast" as cast
 use "std:errors" as errors
 use "std:slices" as slices
 
@@ -12,7 +13,10 @@ pub randomBytes(output u8[]) !void:
     if slices.count(output) > 4294967295:
         throw errors.wouldOverflow("random byte request is too large")
     ..
-    if ext_win_BCryptGenRandom(none, slices.toPtr(output), slices.count(output), 2) < 0:
+
+    size u32 = cast.numLossy(output.count())
+    #size := cast.u64to32(slices.count(output))
+    if ext_win_BCryptGenRandom(none, slices.toPtr(output), size,  2) < 0:
         throw errors.failure("operating-system random source failed")
     ..
 ..

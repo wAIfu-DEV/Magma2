@@ -4,6 +4,8 @@ mod llvm_cache
 # lookup only after parsing/linking/checking the current graph.
 # @author codex (GPT6 Luna)
 
+use "llvm_tools" llvm_tools
+
 use "std:fs" fs
 use "std:path" path
 use "std:strings" strings
@@ -22,7 +24,7 @@ use "std:list" ls
 use "shared/filectx" fctx
 use "compiler_platform" platform
 
-const SCHEMA str = "magma-bitcode-cache-v6"
+const SCHEMA str = "magma-bitcode-cache-v7"
 const DIGEST_HEX_BYTES u64 = 40
 
 pub Cache(
@@ -292,7 +294,9 @@ prepareThinLtoInput(cache Cache*, file fctx.FileCtx*, bitcodeDigest str, sourceP
     optimizationFlag := try strings.concat("-O", optimization)
     defer optimizationFlag.free()
     arguments := []str("-Wno-override-module", "-target", cache.targetTriple, "-x", "ir", "-c", "-flto=thin", optimizationFlag, "-o", temporaryPath, sourcePath)
-    exitCode := try proc.exec("clang", arguments)
+    clang := try llvm_tools.executable("clang")
+    defer clang.free()
+    exitCode := try proc.exec(clang, arguments)
     if exitCode != 0:
         removeQuietly(temporaryPath)
         throw "clang failed to prepare a cached ThinLTO module"
@@ -488,14 +492,18 @@ pub assembleAndPublish(cache Cache*, file fctx.FileCtx*, interfaceFingerprint st
     # This function runs inside one assembly Future. Use the synchronous child
     # wait here so a single-worker executor never blocks waiting on a nested
     # Future queued to that same executor.
-    exitCode := try proc.exec("llvm-as", arguments)
+    assembler := try llvm_tools.executable("llvm-as")
+    defer assembler.free()
+    exitCode := try proc.exec(assembler, arguments)
     if exitCode != 0:
         removeQuietly(bitcodePath)
         removeQuietly(summaryPath)
         throw "llvm-as failed for a lowered module"
     ..
     summaryArguments := []str("-module-summary", "-o", summaryPath, bitcodePath)
-    summaryCode := try proc.exec("opt", summaryArguments)
+    opt := try llvm_tools.executable("opt")
+    defer opt.free()
+    summaryCode := try proc.exec(opt, summaryArguments)
     if summaryCode != 0:
         removeQuietly(llvmPath)
         removeQuietly(bitcodePath)
@@ -554,7 +562,9 @@ pub linkModulesToIR(cache Cache*, files fctx.FileArray, optimizationLevel u64, o
         bitcodePath := try moduleBitcodePath(cache, file)
         try arguments.pushRight(move bitcodePath)
     ..
-    linker := try proc.execAsync("llvm-link", arguments.view())
+    llvmLink := try llvm_tools.executable("llvm-link")
+    defer llvmLink.free()
+    linker := try proc.execAsync(llvmLink, arguments.view())
     exitCode := try linker.await()
     if exitCode != 0:
         throw "llvm-link failed while producing LLVM IR"
@@ -567,7 +577,9 @@ pub linkModulesToIR(cache Cache*, files fctx.FileArray, optimizationLevel u64, o
     targetTripleFlag := try strings.concat("-mtriple=", cache.targetTriple)
     defer targetTripleFlag.free()
     optimizationArguments := []str(optimizationFlag, targetTripleFlag, "-S", "-o", outputTemp, linkedPath)
-    optimizationCode := try proc.exec("opt", optimizationArguments)
+    opt := try llvm_tools.executable("opt")
+    defer opt.free()
+    optimizationCode := try proc.exec(opt, optimizationArguments)
     if optimizationCode != 0:
         throw "opt failed while optimizing linked LLVM IR"
     ..
@@ -575,7 +587,8 @@ pub linkModulesToIR(cache Cache*, files fctx.FileArray, optimizationLevel u64, o
 ..
 
 pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threadCount u64, outputPath str, produceExecutable bool, produceSharedLibrary bool) !void:
-    executable := "clang"
+    executable := try llvm_tools.executable("clang")
+    defer executable.free()
     linkInputBuilder := try builder.new()
     defer linkInputBuilder.free()
     try appendLinkField(addrof linkInputBuilder, "magma-thinlto-link-v5")

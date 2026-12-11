@@ -81,6 +81,18 @@ pub mainWithCancellation(flags options.CompilerFlags, cancellation abort.Signal)
     ret try mainWithOptions(flags, cancellation, true)
 ..
 
+# The MinGW linker adds .exe when the executable basename has no suffix.
+resolveLinkOutput(output str, emitExecutable bool) !$str:
+    if emitExecutable && platform.isWindows():
+        extension := try path.extension(output)
+        defer extension.free()
+        if extension == "":
+            ret try strings.concat(output, ".exe")
+        ..
+    ..
+    ret try strings.copy(output)
+..
+
 pub mainWithOptions(flags options.CompilerFlags, cancellation abort.Signal, lspMode bool) !u32:
     ret try mainWithInput(flags, cancellation, lspMode, "", "", "", 0, none)
 ..
@@ -496,7 +508,9 @@ mainWithInput(flags options.CompilerFlags, cancellation abort.Signal, lspMode bo
         ..
     ..
 
-    linkOutput := try path.join([]str(gl.cwd, flags.output))
+    requestedOutput := try path.join([]str(gl.cwd, flags.output))
+    defer requestedOutput.free()
+    linkOutput := try resolveLinkOutput(requestedOutput, emitExecutable)
     defer linkOutput.free()
     linkStartTick := time.ticks()
 

@@ -1614,6 +1614,8 @@ addressOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
                 try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.ADDRESS_PARAMETER, source=value.decl, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
             ..
         ..
+    case nt.Expr.NumberCast:
+        origins = try addressOrigins(a, flow, value.operand, depth + 1)
     case nt.Expr.InlineLLVM:
         if value.operation == "ptrtoint" && value.args.count() == 1:
             origins = try pointerOrigins(a, flow, try value.args.get(0), depth + 1)
@@ -3149,6 +3151,7 @@ expressionType(expression nt.Expr*) nt.Type*:
     case nt.Expr.TemplatedIndirectCall: ret value.type
     case nt.Expr.Try: ret value.type
     case nt.Expr.Assign: ret value.type
+    case nt.Expr.NumberCast: ret value.type
     case nt.Expr.InlineLLVM: ret value.type
     else: ret none
     ..
@@ -4552,6 +4555,8 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
         try readExpression(a, flow, value.expr, false)
         try checkThrowingFailure(a, flow, value.sourcePos)
         flow.terminated = true
+    case nt.Expr.NumberCast:
+        try readExpression(a, flow, value.operand, false)
     case nt.Expr.InlineLLVM:
         for i := 0 to value.args.count():
             try readExpression(a, flow, value.args.get(i), false)
@@ -6025,6 +6030,8 @@ scanOwnershipExpression(a Analyzer*, summary OwnershipSummary*, header nt.Header
         for i := 0 to value.args.count(): try scanOwnershipExpression(a, summary, header, value.args.get(i)) ..
     case nt.Expr.Array:
         try scanOwnershipExpression(a, summary, header, value.length)
+    case nt.Expr.NumberCast:
+        try scanOwnershipExpression(a, summary, header, value.operand)
     case nt.Expr.InlineLLVM:
         for i := 0 to value.args.count():
             argument := try value.args.get(i)
