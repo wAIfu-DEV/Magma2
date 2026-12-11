@@ -3,6 +3,7 @@ mod file_impl_win
 
 
 use "std:win/types" as win
+use "std:c" as c
 use "std:utf8"      as utf8
 use "std:allocator" as alc
 use "std:slices"    as slices
@@ -21,6 +22,7 @@ ext ext_win32_ReadFile         ReadFile(handle win.HANDLE, buffer win.LPVOID, by
 ext ext_win32_GetStdHandle     GetStdHandle(handleNum win.DWORD) win.HANDLE
 ext ext_win32_SetFilePointerEx SetFilePointerEx(handle win.HANDLE, distance win.LONGLONG, newPosition win.LONGLONG*, moveMethod win.DWORD) win.BOOL
 ext ext_win32_GetLastError     GetLastError() win.DWORD
+ext ext_win_isatty _isatty(fd c.int) c.int
 
 global cachedStdin ptr
 global cachedStdout ptr
@@ -204,10 +206,35 @@ pub stdoutConst() writer.ConstWriter*:
    ret addrof gl_stdoutWriter
 ..
 
+# No-error stdout path for C ABI callbacks that cannot receive Magma context.
+pub noctx writeNoContext(bytes str) void:
+   handle := standardHandle(0xFFFFFFF5)
+   if handle == none:
+      ret
+   ..
+   total u64 = 0
+   loop total < bytes.__byteCount:
+      remaining := bytes.__byteCount - total
+      chunk u32 = @llvm("trunc", remaining, u32)
+      offsetI64 i64 = @llvm("bitcast", total, i64)
+      next u8* = @llvm("offset", bytes.__data, offsetI64, u8*)
+      written win.DWORD = 0
+      if ext_win32_WriteFile(handle, next, chunk, addrof written, none) == 0 || written == 0:
+         ret
+      ..
+      writtenUnsigned u64 = @llvm("zext", written, u64)
+      total = total + writtenUnsigned
+   ..
+..
+
 # Returns a writer for the Win32 standard error handle.
 # O(1).
 pub stderr() writer.Writer:
    ret gl_stderr.protoBorrow()
+..
+
+pub stdoutIsTerminal() bool:
+   ret ext_win_isatty(1) != 0
 ..
 
 Stdin impl reader.Reader(handle ptr)

@@ -8,7 +8,7 @@ use "std:strings" as strings
 use "std:net/address" as address
 use "std:net/byte_order" as byte_order
 
-SockAddrIn(family u16, port u16, addr u32, zero u64)
+SockAddrIn(family u16, port u16, addr u32, reserved0 u64)
 SockAddrIn6(family u16, port u16, flowInfo u32, addr0 u32, addr1 u32, addr2 u32, addr3 u32, scopeId u32)
 AddrInfo(flags i32, family i32, kind i32, protocol i32, addrLength u32, addr ptr, canonicalName u8*, next AddrInfo*)
 

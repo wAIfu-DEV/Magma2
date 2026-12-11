@@ -132,7 +132,7 @@ ThreadPool.executor() executor.Executor:
     ret this.protoBorrow()
 ..
 
-ThreadPool.closeIfActive() !void:
+destr ThreadPool.closeIfActive() !void:
     if this.state != none:
         try this.close()
     ..

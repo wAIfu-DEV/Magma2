@@ -21,6 +21,10 @@ pub NodeArray[T](
     capacity u64
 )
 
+pub SourceSpan(sourceStart u64, sourceEnd u64)
+
+pub MemberCandidate(name str, declaration declr.Decl*)
+
 pub emptyNodeArray[T]() NodeArray[T]:
     ret NodeArray[T](data=none, length=0, capacity=0)
 ..
@@ -35,6 +39,10 @@ pub emptyStringArray() NodeArray[str]:
 
 pub emptyIndexArray() NodeArray[u64]:
     ret emptyNodeArray[u64]()
+..
+
+pub emptySourceSpanArray() NodeArray[SourceSpan]:
+    ret emptyNodeArray[SourceSpan]()
 ..
 
 pub emptyExpressionArray() NodeArray[Expr*]:
@@ -196,9 +204,69 @@ pub union Type impl Node(
     Throwing(ofType Type*)
     Function(args NodeArray[Type*], returnType Type*, noContext bool)
     CompilerKnown(name str, resolvedValue str)
+    IntAny()
+    FloatAny()
     Void(x u8)
 )
 
+
+pub isPrototypeValue(type Type*, depth u64) bool:
+    if type == none || depth > 32:
+        ret false
+    ..
+    match loadTypeNode(type) as value:
+    case Type.Named:
+        if value.decl == none:
+            ret false
+        ..
+        match value.decl.kind as declaration:
+        case declr.DeclKind.Proto:
+            ret true
+        case declr.DeclKind.Alias:
+            ret isPrototypeValue(declaration.target, depth + 1)
+        else:
+            ret false
+        ..
+    case Type.Owned:
+        ret isPrototypeValue(value.ofType, depth + 1)
+    else:
+        ret false
+    ..
+..
+
+pub hasBoxedPrototypeField(type Type*, depth u64) bool:
+    if type == none || depth > 32:
+        ret false
+    ..
+    match loadTypeNode(type) as value:
+    case Type.Owned:
+        ret isPrototypeValue(value.ofType, 0) || hasBoxedPrototypeField(value.ofType, depth + 1)
+    case Type.Named:
+        if value.decl == none:
+            ret false
+        ..
+        match value.decl.kind as declaration:
+        case declr.DeclKind.Alias:
+            ret hasBoxedPrototypeField(declaration.target, depth + 1)
+        case declr.DeclKind.Struct:
+            for i := 0 to declaration.fields.count():
+                field, failure := declaration.fields.get(i)
+                if failure.ok():
+                    match field.kind as member:
+                    case declr.DeclKind.Field:
+                        if hasBoxedPrototypeField(member.type, depth + 1):
+                            ret true
+                        ..
+                    else:
+                    ..
+                ..
+            ..
+        else:
+        ..
+    else:
+    ..
+    ret false
+..
 
 pub union Stmt impl Node(
     Body(statements NodeArray[Stmt*], scope declr.Scope*)
@@ -290,12 +358,12 @@ pub enum CallKind u8(
 
 pub union Expr impl Node(
     Empty()
-    Literal(type Type*, literal Literal*)
+    Literal(type Type*, literal Literal*, sourcePos origin.FilePos, sourceStart u64, sourceEnd u64)
     Zero(type Type*, sourcePos origin.FilePos)
     Named(type Type*, name str, decl declr.Decl*, category ValueCategory, sourcePos origin.FilePos)
     EnumVariant(type Type*, name str, decl declr.Decl*, sourcePos origin.FilePos)
     InferredStructConstructor(type Type*, decl declr.Decl*, args NodeArray[Expr*], sourcePos origin.FilePos)
-    MemberAccess(type Type*, owner Expr*, member Expr*, category ValueCategory, isProtoMethod bool)
+    MemberAccess(type Type*, owner Expr*, member Expr*, category ValueCategory, isProtoMethod bool, dotEnd u64, memberSpan SourceSpan, memberCandidates NodeArray[MemberCandidate])
     Subscript(type Type*, owner Expr*, index Expr*, category ValueCategory, genericReference bool, genericTypeArg Type*)
     Array(type Type*, length Expr*, inferLength bool, resolvedLength u64, hasResolvedLength bool, resolvedIndices NodeArray[u64])
     Embed(path str)
@@ -304,16 +372,17 @@ pub union Expr impl Node(
     VarDef(type Type*, name str, decl declr.Decl*, boundedCount str, sourcePos origin.FilePos)
     VarDefAssign(type Type*, name str, assignment Expr*, decl declr.Decl*, sourcePos origin.FilePos)
     VarDefAssignDestructure(type Type*, nameValue str, nameError str, call Expr*, valueDecl declr.Decl*, errorDecl declr.Decl*)
+    TypeInfo(type Type*, operand Type*)
     Sizeof(type Type*, operand Type*)
     Unary(type Type*, op u8, operand Expr*, category ValueCategory, floatingPoint bool)
     Move(type Type*, operand Expr*)
-    Binary(type Type*, op u8, left Expr*, right Expr*, protoEquality bool, stringEquality bool, floatingPoint bool, unsignedOperation bool)
+    Binary(type Type*, op u8, left Expr*, right Expr*, sourcePos origin.FilePos, protoEquality bool, stringEquality bool, floatingPoint bool, unsignedOperation bool)
     DirectCall(type Type*, decl declr.Decl*, args NodeArray[Expr*], typeArgs NodeArray[Type*], sourcePos origin.FilePos, callKind CallKind)
     TemplatedDirectCall(type Type*, decl declr.Decl*, args NodeArray[Expr*], typeArgs NodeArray[Type*], sourcePos origin.FilePos, callKind CallKind)
-    IndirectCall(type Type*, owner Expr*, args NodeArray[Expr*], typeArgs NodeArray[Type*], sourcePos origin.FilePos, callKind CallKind, target declr.Decl*)
-    TemplatedIndirectCall(type Type*, owner Expr*, args NodeArray[Expr*], typeArgs NodeArray[Type*], sourcePos origin.FilePos, callKind CallKind, target declr.Decl*)
+    IndirectCall(type Type*, owner Expr*, args NodeArray[Expr*], argumentSpans NodeArray[SourceSpan], typeArgs NodeArray[Type*], sourcePos origin.FilePos, sourceStart u64, sourceEnd u64, callKind CallKind, target declr.Decl*)
+    TemplatedIndirectCall(type Type*, owner Expr*, args NodeArray[Expr*], argumentSpans NodeArray[SourceSpan], typeArgs NodeArray[Type*], sourcePos origin.FilePos, sourceStart u64, sourceEnd u64, callKind CallKind, target declr.Decl*)
     GenericApply(type Type*, owner Expr*, typeArgs NodeArray[Type*])
-    Try(type Type*, call Expr*)
+    Try(type Type*, call Expr*, sourcePos origin.FilePos, sourceStart u64, sourceEnd u64)
     Assign(type Type*, assignee Expr*, expr Expr*, sourcePos origin.FilePos, resolvedFieldIndex u64, hasResolvedFieldIndex bool)
     Return(expr Expr*, sourcePos origin.FilePos)
     Throw(expr Expr*, sourcePos origin.FilePos)

@@ -7,6 +7,11 @@ mod safety_checker
 use "std:errors" errs
 use "std:list" ls
 use "std:strings" strgs
+use "std:future" fut
+use "std:executor" executor
+use "std:adaptive_spinlock" adsl
+use "std:time" time
+use "std:cast" cast
 use "std:builder" builder
 
 use "shared/filectx" fctx
@@ -16,6 +21,7 @@ use "shared/comperr" comperr
 use "shared/origin" org
 use "shared/token_types" tkt
 use "decl_resolver" dclr
+use "helper/logger" log
 
 pub enum OwnerState u8(
     LIVE,
@@ -62,6 +68,28 @@ Flow(
     terminated bool
 )
 
+enum SafetyPathKind u8(
+    FIELD,
+    POINTER_FIELD,
+    INDEX_WILDCARD,
+    OPAQUE,
+)
+
+# Immutable field path segment. Nodes are shared by flow facts and summaries.
+SafetyPathNode(
+    parent SafetyPathNode*
+    field dclr.Decl*
+    kind SafetyPathKind
+)
+
+global safetyPathArena nt.NodeArray[SafetyPathNode*]
+global safetyPathLockStorage adsl.AdaptiveSpinLock
+
+SafetyFileResult(
+    diagnostics ls.List[comperr.CompErr]
+    hasErrors bool
+)
+
 BooleanPathFact(
     declaration dclr.Decl*
     value bool
@@ -69,7 +97,7 @@ BooleanPathFact(
 
 AggregateFieldFact(
     root dclr.Decl*
-    path str
+    path SafetyPathNode*
     state OwnerState
 )
 
@@ -95,7 +123,7 @@ enum PointerOriginKind u8(
 PointerOrigin(
     kind PointerOriginKind
     source dclr.Decl*
-    path str
+    path SafetyPathNode*
     stackSlice bool
     uncertain bool
     nullOrigin bool
@@ -103,12 +131,12 @@ PointerOrigin(
 
 ReturnedParameterPath(
     parameter dclr.Decl*
-    path str
+    path SafetyPathNode*
 )
 
 PointerFact(
     destination dclr.Decl*
-    path str
+    path SafetyPathNode*
     source dclr.Decl*
     stackSlice bool
     uncertain bool
@@ -134,9 +162,19 @@ PointerSummary(
     unknownOrigin bool
 )
 
+PointerSummaryWork(
+    file fctx.FileCtx*
+    function dclr.Decl*
+    header nt.Header*
+    body nt.Stmt*
+    specialized bool
+    typeArgs nt.NodeArray[nt.Type*]
+    dependencies nt.NodeArray[dclr.Decl*]
+)
+
 PointerStoreFact(
     parameter dclr.Decl*
-    path str
+    path SafetyPathNode*
     origins nt.NodeArray[PointerOrigin]
 )
 
@@ -150,6 +188,17 @@ OwnershipSummary(
     mutatedParameters nt.NodeArray[dclr.Decl*]
     mutatesGlobal bool
     effectCallSites nt.NodeArray[PointerEffectCallSite]
+    conditionalDepth u64
+)
+
+OwnershipSummaryLookupEntry(
+    function dclr.Decl*
+    summaryIndex u64
+)
+
+OwnershipSummaryLookup(
+    entries OwnershipSummaryLookupEntry*
+    capacity u64
 )
 
 PointerEffectCallSite(
@@ -203,6 +252,7 @@ BoundContext(
 
 Analyzer(
     file fctx.FileCtx*
+    files fctx.FileArray
     currentHeader nt.Header*
     borrowTransferRoot dclr.Decl*
     borrowTransferAnalyzed bool
@@ -210,6 +260,7 @@ Analyzer(
     destructorMethods dclr.DeclArray
     pointerSummaries nt.NodeArray[PointerSummary]
     ownershipSummaries nt.NodeArray[OwnershipSummary]
+    ownershipSummaryLookup OwnershipSummaryLookup
     diagnostics ls.List[comperr.CompErr]
     hasErrors bool
     scope u64
@@ -218,17 +269,188 @@ Analyzer(
     strictChecking bool
     boundedContext BoundContext*
     pointerSummaryChanged bool
-    pointerSummariesFinalizing bool
+    currentPointerSummary dclr.Decl*
+    currentPointerSummaryDependencies nt.NodeArray[dclr.Decl*]
 )
+
+SafetyFileWork(
+    shared Analyzer*
+    file fctx.FileCtx*
+    result SafetyFileResult*
+)
+
+ownershipSummaryHash(function dclr.Decl*) u64:
+    address := cast.ptou(function)
+    address = address ^ (address >> 33)
+    address = address * 0xff51afd7ed558ccd
+    address = address ^ (address >> 33)
+    ret address
+..
+
+buildOwnershipSummaryLookup(summaries nt.NodeArray[OwnershipSummary]) !OwnershipSummaryLookup:
+    capacity := summaries.count() * 2 + 1
+    if capacity == 1:
+        ret OwnershipSummaryLookup(entries=none, capacity=0)
+    ..
+    entries := try ctx.alloc.allocT[OwnershipSummaryLookupEntry](capacity)
+    for i := 0 to capacity:
+        entries[i] = OwnershipSummaryLookupEntry(function=none, summaryIndex=0)
+    ..
+    for summaryIndex := 0 to summaries.count():
+        summary := try summaries.get(summaryIndex)
+        if summary.function == none:
+            continue
+        ..
+        slot := ownershipSummaryHash(summary.function) % capacity
+        unsafe:
+            loop entries[slot].function != none && entries[slot].function != summary.function:
+                slot = (slot + 1) % capacity
+            ..
+            if entries[slot].function == none:
+                entries[slot] = OwnershipSummaryLookupEntry(function=summary.function, summaryIndex=summaryIndex)
+            ..
+        ..
+    ..
+    ret OwnershipSummaryLookup(entries=entries, capacity=capacity)
+..
+
+ownershipSummaryIndex(a Analyzer*, function dclr.Decl*, index u64*) bool:
+    if function == none || a.ownershipSummaryLookup.entries == none:
+        ret false
+    ..
+    slot := ownershipSummaryHash(function) % a.ownershipSummaryLookup.capacity
+    probes u64 = 0
+    unsafe:
+        loop probes < a.ownershipSummaryLookup.capacity:
+            entry := a.ownershipSummaryLookup.entries[slot]
+            if entry.function == none:
+                ret false
+            ..
+            if entry.function == function:
+                *index = entry.summaryIndex
+                ret true
+            ..
+            slot = (slot + 1) % a.ownershipSummaryLookup.capacity
+            probes = probes + 1
+        ..
+    ..
+    ret false
+..
 
 emptyFacts() OwnerFactArray:
     ret OwnerFactArray(data=none, length=0, capacity=0)
 ..
 
-findAggregateFact(flow Flow*, root dclr.Decl*, path str, index u64*) !bool:
+newSafetyPath(parent SafetyPathNode*, kind SafetyPathKind, field dclr.Decl*) !$SafetyPathNode*:
+    node SafetyPathNode* = try ctx.alloc.allocT[SafetyPathNode](1)
+    node.parent = parent
+    node.field = field
+    node.kind = kind
+    safetyPathLockStorage.lock()
+    defer safetyPathLockStorage.unlock()
+    try safetyPathArena.pushRight(ctx.alloc, node)
+    ret node
+..
+
+freeSafetyPathArenaNodes() void:
+    for i := 0 to safetyPathArena.length:
+        node SafetyPathNode*
+        unsafe: node = safetyPathArena.data[i] ..
+        ctx.alloc.free(node)
+    ..
+    if safetyPathArena.data != none: ctx.alloc.free(safetyPathArena.data) ..
+    safetyPathArena = nt.emptyNodeArray[SafetyPathNode*]()
+..
+
+opaqueSafetyPath() !$SafetyPathNode*:
+    ret try newSafetyPath(none, SafetyPathKind.OPAQUE, none)
+..
+
+sameSafetyPath(left SafetyPathNode*, right SafetyPathNode*) bool:
+    if left == right: ret true ..
+    loop left != none && right != none:
+        if left.kind != right.kind || left.field != right.field:
+            ret false
+        ..
+        left = left.parent
+        right = right.parent
+    ..
+    ret left == none && right == none
+..
+
+safetyPathWithin(candidate SafetyPathNode*, prefix SafetyPathNode*) bool:
+    candidateLength u64 = 0
+    prefixLength u64 = 0
+    current := candidate
+    loop current != none:
+        candidateLength = candidateLength + 1
+        current = current.parent
+    ..
+    current = prefix
+    loop current != none:
+        prefixLength = prefixLength + 1
+        current = current.parent
+    ..
+    if prefixLength > candidateLength: ret false ..
+    steps := candidateLength - prefixLength
+    loop steps > 0:
+        candidate = candidate.parent
+        steps = steps - 1
+    ..
+    ret sameSafetyPath(candidate, prefix)
+..
+
+safetyPathFieldName(field dclr.Decl*) str:
+    if field == none: ret "" ..
+    match field.kind as kind:
+    case dclr.DeclKind.Field: ret kind.name
+    else: ret ""
+    ..
+..
+
+safetyPathTextLength(path SafetyPathNode*) u64:
+    length u64 = 0
+    loop path != none:
+        if path.kind == SafetyPathKind.FIELD:
+            length = length + safetyPathFieldName(path.field).countBytes()
+            if path.parent != none: length = length + 1 ..
+        elif path.kind == SafetyPathKind.POINTER_FIELD:
+            length = length + safetyPathFieldName(path.field).countBytes() + 2
+        elif path.kind == SafetyPathKind.INDEX_WILDCARD:
+            length = length + 3
+        elif path.kind == SafetyPathKind.OPAQUE:
+            length = length + 1
+        ..
+        path = path.parent
+    ..
+    ret length
+..
+
+safetyPathHasWildcard(path SafetyPathNode*) bool:
+    loop path != none:
+        if path.kind == SafetyPathKind.INDEX_WILDCARD: ret true ..
+        path = path.parent
+    ..
+    ret false
+..
+
+joinSafetyPaths(base SafetyPathNode*, relative SafetyPathNode*) !$SafetyPathNode*:
+    if (base != none && base.kind == SafetyPathKind.OPAQUE) || (relative != none && relative.kind == SafetyPathKind.OPAQUE):
+        ret try opaqueSafetyPath()
+    ..
+    if safetyPathHasWildcard(base):
+        ret try newSafetyPath(none, SafetyPathKind.INDEX_WILDCARD, none)
+    ..
+    if base == none: ret relative ..
+    if relative == none: ret base ..
+    joined := try joinSafetyPaths(base, relative.parent)
+    ret try newSafetyPath(joined, relative.kind, relative.field)
+..
+
+findAggregateFact(flow Flow*, root dclr.Decl*, path SafetyPathNode*, index u64*) !bool:
     for i := 0 to flow.aggregateFacts.count():
         fact := try flow.aggregateFacts.get(i)
-        if fact.root == root && strgs.compare(fact.path, path):
+        if fact.root == root && sameSafetyPath(fact.path, path):
             unsafe: *index = i ..
             ret true
         ..
@@ -366,14 +588,8 @@ recordBorrowedCallResult(a Analyzer*, flow Flow*, destination dclr.Decl*, expres
                             else: backing = backing
                             ..
                             try setBorrowOrigin(flow, destination, returned.field, backing, backing == none)
-                            match returned.field.kind as fieldKind:
-                            case dclr.DeclKind.Field:
-                                fieldPath := try strgs.copy(fieldKind.name)
-                                defer fieldPath.free()
-                                try setAggregateFact(flow, destination, fieldPath, OwnerState.BORROWED)
-                            else:
-                                continue
-                            ..
+                            fieldPath := try newSafetyPath(none, SafetyPathKind.FIELD, returned.field)
+                            try setAggregateFact(flow, destination, fieldPath, OwnerState.BORROWED)
                         ..
                     else:
                         continue
@@ -460,109 +676,72 @@ returnBorrowSummaryCovers(a Analyzer*, flow Flow*, root dclr.Decl*) !bool:
     ret true
 ..
 
-aggregatePathPrefix(parts strgs.Split, count u64) !$str:
-    output := try builder.new()
-    defer output.free()
-    for i := 0 to count:
-        if i > 0: try output.appendBorrowed(".") ..
-        try output.appendCopy(try parts.get(i))
-    ..
-    ret try output.build()
-..
-
-appendAggregatePath(prefix str, fieldName str) !$str:
-    if prefix.countBytes() == 0: ret try strgs.copy(fieldName) ..
-    output := try builder.new()
-    defer output.free()
-    try output.appendCopy(prefix)
-    try output.appendBorrowed(".")
-    try output.appendCopy(fieldName)
-    ret try output.build()
-..
-
-setAggregateFact(flow Flow*, root dclr.Decl*, path str, state OwnerState) !void:
+setAggregateFact(flow Flow*, root dclr.Decl*, path SafetyPathNode*, state OwnerState) !void:
     index u64
     if try findAggregateFact(flow, root, path, addrof index):
         fact := try flow.aggregateFacts.get(index)
         fact.state = state
         try flow.aggregateFacts.set(index, fact)
     else:
-        try flow.aggregateFacts.pushRight(ctx.alloc, AggregateFieldFact(root=root, path=try strgs.copy(path), state=state))
+        try flow.aggregateFacts.pushRight(ctx.alloc, AggregateFieldFact(root=root, path=path, state=state))
     ..
 ..
 
-aggregatePath(expression nt.Expr*) !$str:
-    if expression == none: ret try strgs.copy("") ..
+aggregatePath(expression nt.Expr*) !$SafetyPathNode*:
+    if expression == none: ret none ..
     match expression as value:
     case nt.Expr.Named:
-        ret try strgs.copy("")
+        ret none
     case nt.Expr.MemberAccess:
         ownerType := expressionType(value.owner)
         match ownerType as ownerKind:
         case nt.Type.Pointer:
-            ret try strgs.copy("!")
+            ret try opaqueSafetyPath()
         else:
             ownerPath := try aggregatePath(value.owner)
-            defer ownerPath.free()
-            if strgs.compare(ownerPath, "!"): ret try strgs.copy("!") ..
-        ..
-        prefix := try aggregatePath(value.owner)
-        defer prefix.free()
-        match value.member as member:
-        case nt.Expr.Named:
-            if prefix.countBytes() == 0:
-                ret try strgs.copy(member.name)
+            if ownerPath != none && ownerPath.kind == SafetyPathKind.OPAQUE: ret ownerPath ..
+            match value.member as member:
+            case nt.Expr.Named:
+                if member.decl == none: ret try opaqueSafetyPath() ..
+                ret try newSafetyPath(ownerPath, SafetyPathKind.FIELD, member.decl)
+            else:
+                ret none
             ..
-            withSeparator := try strgs.concat(prefix, ".")
-            defer withSeparator.free()
-            ret try strgs.concat(withSeparator, member.name)
-        else:
-            ret try strgs.copy("")
         ..
     else:
-        ret try strgs.copy("")
+        ret none
     ..
 ..
 
-pointerPlacePath(expression nt.Expr*) !$str:
-    if expression == none: ret try strgs.copy("") ..
+pointerPlacePath(expression nt.Expr*) !$SafetyPathNode*:
+    if expression == none: ret none ..
     match expression as value:
-    case nt.Expr.Named: ret try strgs.copy("")
+    case nt.Expr.Named: ret none
     case nt.Expr.MemberAccess:
         prefix := try pointerPlacePath(value.owner)
-        defer prefix.free()
-        if strgs.compare(prefix, "!"):
-            ret try strgs.copy("!")
+        if prefix != none && prefix.kind == SafetyPathKind.OPAQUE:
+            ret prefix
         ..
         match value.member as member:
         case nt.Expr.Named:
-            match expressionType(value.owner) as ownerType:
+            if member.decl == none: ret try opaqueSafetyPath() ..
+            ownerType := expressionType(value.owner)
+            if ownerType == none: ret try opaqueSafetyPath() ..
+            match ownerType as ownerKind:
             case nt.Type.Pointer:
-                if prefix.countBytes() == 0:
-                    ret try strgs.concat("->", member.name)
-                ..
-                withSeparator := try strgs.concat(prefix, "->")
-                defer withSeparator.free()
-                ret try strgs.concat(withSeparator, member.name)
+                ret try newSafetyPath(prefix, SafetyPathKind.POINTER_FIELD, member.decl)
             else:
-                if prefix.countBytes() == 0:
-                    ret try strgs.copy(member.name)
-                ..
-                withSeparator := try strgs.concat(prefix, ".")
-                defer withSeparator.free()
-                ret try strgs.concat(withSeparator, member.name)
+                ret try newSafetyPath(prefix, SafetyPathKind.FIELD, member.decl)
             ..
         else:
-            ret try strgs.copy("!")
+            ret try opaqueSafetyPath()
         ..
     case nt.Expr.Subscript:
         prefix := try pointerPlacePath(value.owner)
-        defer prefix.free()
-        if strgs.compare(prefix, "!"): ret try strgs.copy("!") ..
-        if prefix.countBytes() == 0: ret try strgs.copy("[*]") ..
-        ret try strgs.concat(prefix, "[*]")
+        if prefix != none && prefix.kind == SafetyPathKind.OPAQUE: ret prefix ..
+        ret try newSafetyPath(prefix, SafetyPathKind.INDEX_WILDCARD, none)
     case nt.Expr.Move: ret try pointerPlacePath(value.operand)
-    else: ret try strgs.copy("!")
+    else: ret try opaqueSafetyPath()
     ..
 ..
 
@@ -576,7 +755,7 @@ aggregateDeclaration(value nt.Type*, depth u64) dclr.Decl*:
     ..
 ..
 
-collectAggregateFields(a Analyzer*, flow Flow*, root dclr.Decl*, value nt.Type*, prefix str, state OwnerState, depth u64) !void:
+collectAggregateFields(a Analyzer*, flow Flow*, root dclr.Decl*, value nt.Type*, prefix SafetyPathNode*, state OwnerState, depth u64) !void:
     if depth > 24:
         ret
     ..
@@ -590,8 +769,7 @@ collectAggregateFields(a Analyzer*, flow Flow*, root dclr.Decl*, value nt.Type*,
             field := try kind.fields.get(i)
             match field.kind as fieldKind:
             case dclr.DeclKind.Field:
-                path := try appendAggregatePath(prefix, fieldKind.name)
-                defer path.free()
+                path := try newSafetyPath(prefix, SafetyPathKind.FIELD, field)
                 if trackedType(a, fieldKind.type, 0):
                     try setAggregateFact(flow, root, path, state)
                 ..
@@ -607,13 +785,9 @@ collectAggregateFields(a Analyzer*, flow Flow*, root dclr.Decl*, value nt.Type*,
     ..
 ..
 
-aggregatePathState(flow Flow*, root dclr.Decl*, path str) !OwnerState:
-    parts := try strgs.split(path, ".")
-    defer parts.free()
-    depth := parts.count()
-    loop depth > 0:
-        current := try aggregatePathPrefix(parts, depth)
-        defer current.free()
+aggregatePathState(flow Flow*, root dclr.Decl*, path SafetyPathNode*) !OwnerState:
+    current := path
+    loop current != none:
         index u64
         if try findAggregateFact(flow, root, current, addrof index):
             fact := try flow.aggregateFacts.get(index)
@@ -621,24 +795,19 @@ aggregatePathState(flow Flow*, root dclr.Decl*, path str) !OwnerState:
                 ret fact.state
             ..
         ..
-        depth = depth - 1
+        current = current.parent
     ..
-    if path.countBytes() == 0:
+    if path == none:
         ret try aggregateRootState(flow, root)
     ..
     ret OwnerState.LIVE
 ..
 
-hasAggregatePath(flow Flow*, root dclr.Decl*, path str) !bool:
+hasAggregatePath(flow Flow*, root dclr.Decl*, path SafetyPathNode*) !bool:
     for i := 0 to flow.aggregateFacts.count():
         fact := try flow.aggregateFacts.get(i)
         if fact.root == root:
-            if strgs.compare(fact.path, path): ret true ..
-            prefix := try strgs.concat(path, ".")
-            defer prefix.free()
-            remainder := try strgs.trimPrefix(fact.path, prefix)
-            defer remainder.free()
-            if path.countBytes() == 0 || not strgs.compare(remainder, fact.path): ret true ..
+            if safetyPathWithin(fact.path, path): ret true ..
         ..
     ..
     ret false
@@ -665,17 +834,13 @@ aggregateRootState(flow Flow*, root dclr.Decl*) !OwnerState:
     ret OwnerState.CONSUMED
 ..
 
-setAggregateSubtree(flow Flow*, root dclr.Decl*, path str, state OwnerState) !void:
+setAggregateSubtree(flow Flow*, root dclr.Decl*, path SafetyPathNode*, state OwnerState) !void:
     if not gl.SAFETY_FEATURES_ENABLED:
         ret
     ..
-    prefix := try strgs.concat(path, ".")
-    defer prefix.free()
     for i := 0 to flow.aggregateFacts.count():
         fact := try flow.aggregateFacts.get(i)
-        remainder := try strgs.trimPrefix(fact.path, prefix)
-        defer remainder.free()
-        if fact.root == root && (strgs.compare(fact.path, path) || path.countBytes() == 0 || not strgs.compare(remainder, fact.path)):
+        if fact.root == root && safetyPathWithin(fact.path, path):
             fact.state = state
             try flow.aggregateFacts.set(i, fact)
         ..
@@ -735,6 +900,7 @@ OwnerFactArray.push(fact OwnerFact) !void:
 
 cloneFlow(input Flow) !Flow:
     output := Flow(facts=emptyFacts(), booleanFacts=nt.emptyNodeArray[BooleanPathFact](), aggregateFacts=nt.emptyNodeArray[AggregateFieldFact](), borrowOrigins=nt.emptyNodeArray[BorrowOriginFact](), deferred=nt.emptyNodeArray[DeferAction](), onErrors=nt.emptyNodeArray[ErrorAction](), provenance=nt.emptyNodeArray[PointerFact](), terminated=input.terminated)
+    onerror freeFlow(addrof output)
     for i := 0 to input.facts.length:
         try output.facts.push(try input.facts.get(i))
     ..
@@ -746,7 +912,6 @@ cloneFlow(input Flow) !Flow:
     ..
     for i := 0 to input.aggregateFacts.count():
         fact := try input.aggregateFacts.get(i)
-        fact.path = try strgs.copy(fact.path)
         try output.aggregateFacts.pushRight(ctx.alloc, fact)
     ..
     for i := 0 to input.borrowOrigins.count():
@@ -757,11 +922,48 @@ cloneFlow(input Flow) !Flow:
     ..
     for i := 0 to input.provenance.count():
         fact := try input.provenance.get(i)
-        fact.path = try strgs.copy(fact.path)
         fact.origins = try clonePointerOrigins(fact.origins)
+        onerror freePointerOrigins(addrof fact.origins)
         try output.provenance.pushRight(ctx.alloc, fact)
+        fact.origins = nt.emptyNodeArray[PointerOrigin]()
     ..
     ret output
+..
+
+freePointerFacts(facts nt.NodeArray[PointerFact]*) void:
+    for i := 0 to facts.count():
+        fact PointerFact
+        unsafe: fact = facts.data[i] ..
+        freePointerOrigins(addrof fact.origins)
+    ..
+    if facts.data != none: ctx.alloc.free(facts.data) ..
+    unsafe: *facts = nt.emptyNodeArray[PointerFact]() ..
+..
+
+freeFlow(flow Flow*) void:
+    if flow.facts.data != none: ctx.alloc.free(flow.facts.data) ..
+    if flow.booleanFacts.data != none: ctx.alloc.free(flow.booleanFacts.data) ..
+    if flow.aggregateFacts.data != none: ctx.alloc.free(flow.aggregateFacts.data) ..
+    if flow.borrowOrigins.data != none: ctx.alloc.free(flow.borrowOrigins.data) ..
+    if flow.deferred.data != none: ctx.alloc.free(flow.deferred.data) ..
+    if flow.onErrors.data != none: ctx.alloc.free(flow.onErrors.data) ..
+    freePointerFacts(addrof flow.provenance)
+    flow.facts = emptyFacts()
+    flow.booleanFacts = nt.emptyNodeArray[BooleanPathFact]()
+    flow.aggregateFacts = nt.emptyNodeArray[AggregateFieldFact]()
+    flow.borrowOrigins = nt.emptyNodeArray[BorrowOriginFact]()
+    flow.deferred = nt.emptyNodeArray[DeferAction]()
+    flow.onErrors = nt.emptyNodeArray[ErrorAction]()
+..
+
+replaceFlow(target Flow*, source Flow*) void:
+    previous Flow
+    unsafe:
+        previous = *target
+        *target = move *source
+        *source = newPointerSummaryFlow()
+    ..
+    freeFlow(addrof previous)
 ..
 
 cloneFlowFromPointer(input Flow*) !Flow:
@@ -968,11 +1170,11 @@ removeBooleanPathFact(flow Flow*, index u64) !void:
     flow.booleanFacts.length = flow.booleanFacts.length - 1
 ..
 
-findPointerFact(flow Flow*, declaration dclr.Decl*, path str, index u64*) bool:
+findPointerFact(flow Flow*, declaration dclr.Decl*, path SafetyPathNode*, index u64*) bool:
     for i := 0 to flow.provenance.count():
         fact PointerFact
         unsafe: fact = flow.provenance.data[i] ..
-        if fact.destination == declaration && strgs.compare(fact.path, path):
+        if fact.destination == declaration && sameSafetyPath(fact.path, path):
             unsafe: *index = i ..
             ret true
         ..
@@ -993,19 +1195,51 @@ pointerReceiverStorageOrigins(a Analyzer*, flow Flow*, receiver nt.Expr*) !$nt.N
         ret origins
     ..
     path := try pointerPlacePath(receiver)
-    defer path.free()
     if isGlobalStorage(root):
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.STATIC, source=root, path=try strgs.copy(path), stackSlice=false, uncertain=false, nullOrigin=false))
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.STATIC, source=root, path=path, stackSlice=false, uncertain=false, nullOrigin=false))
     elif try localStorage(root):
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.LOCAL, source=root, path=try strgs.copy(path), stackSlice=false, uncertain=false, nullOrigin=false))
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.LOCAL, source=root, path=path, stackSlice=false, uncertain=false, nullOrigin=false))
     elif callerPointerParameter(root):
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=root, path=try strgs.copy(path), stackSlice=false, uncertain=true, nullOrigin=false))
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=root, path=path, stackSlice=false, uncertain=true, nullOrigin=false))
     ..
     ret origins
 ..
 
 samePointerOrigin(left PointerOrigin, right PointerOrigin) bool:
-    ret left.kind == right.kind && left.source == right.source && strgs.compare(left.path, right.path) && left.stackSlice == right.stackSlice && left.uncertain == right.uncertain && left.nullOrigin == right.nullOrigin
+    ret left.kind == right.kind && left.source == right.source && sameSafetyPath(left.path, right.path) && left.stackSlice == right.stackSlice && left.uncertain == right.uncertain && left.nullOrigin == right.nullOrigin
+..
+
+sameDeclArrayInOrder(left nt.NodeArray[dclr.Decl*], right nt.NodeArray[dclr.Decl*]) !bool:
+    if left.count() != right.count(): ret false ..
+    for i := 0 to left.count():
+        if try left.get(i) != try right.get(i): ret false ..
+    ..
+    ret true
+..
+
+sameReturnedParameterPathsInOrder(left nt.NodeArray[ReturnedParameterPath], right nt.NodeArray[ReturnedParameterPath]) !bool:
+    if left.count() != right.count(): ret false ..
+    for i := 0 to left.count():
+        leftPath := try left.get(i)
+        rightPath := try right.get(i)
+        if leftPath.parameter != rightPath.parameter || not sameSafetyPath(leftPath.path, rightPath.path): ret false ..
+    ..
+    ret true
+..
+
+samePointerStoresInOrder(left nt.NodeArray[PointerStoreFact], right nt.NodeArray[PointerStoreFact]) !bool:
+    if left.count() != right.count(): ret false ..
+    for i := 0 to left.count():
+        leftStore := try left.get(i)
+        rightStore := try right.get(i)
+        if leftStore.parameter != rightStore.parameter || not sameSafetyPath(leftStore.path, rightStore.path) || leftStore.origins.count() != rightStore.origins.count():
+            ret false
+        ..
+        for originIndex := 0 to leftStore.origins.count():
+            if not samePointerOrigin(try leftStore.origins.get(originIndex), try rightStore.origins.get(originIndex)): ret false ..
+        ..
+    ..
+    ret true
 ..
 
 classifyPointerOrigin(origin PointerOrigin*) !void:
@@ -1036,7 +1270,7 @@ addPointerOrigin(origins nt.NodeArray[PointerOrigin]*, origin PointerOrigin) !vo
         ..
     ..
     if origins.count() >= 32 && origin.kind != PointerOriginKind.LOCAL:
-        widened := PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false)
+        widened := PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false)
         for i := 0 to origins.count():
             if samePointerOrigin(try origins.get(i), widened):
                 ret
@@ -1050,10 +1284,16 @@ addPointerOrigin(origins nt.NodeArray[PointerOrigin]*, origin PointerOrigin) !vo
 
 clonePointerOrigins(origins nt.NodeArray[PointerOrigin]) !$nt.NodeArray[PointerOrigin]:
     output := nt.emptyNodeArray[PointerOrigin]()
+    onerror freePointerOrigins(addrof output)
     for i := 0 to origins.count():
         try output.pushRight(ctx.alloc, try origins.get(i))
     ..
     ret output
+..
+
+freePointerOrigins(origins nt.NodeArray[PointerOrigin]*) void:
+    if origins.data != none: ctx.alloc.free(origins.data) ..
+    unsafe: *origins = nt.emptyNodeArray[PointerOrigin]() ..
 ..
 
 unionPointerOrigins(target nt.NodeArray[PointerOrigin]*, other nt.NodeArray[PointerOrigin]) !void:
@@ -1062,29 +1302,34 @@ unionPointerOrigins(target nt.NodeArray[PointerOrigin]*, other nt.NodeArray[Poin
     ..
 ..
 
-setPointerFact(flow Flow*, destination dclr.Decl*, path str, source dclr.Decl*, stackSlice bool, uncertain bool) !void:
+setPointerFact(flow Flow*, destination dclr.Decl*, path SafetyPathNode*, source dclr.Decl*, stackSlice bool, uncertain bool) !void:
     if destination == none:
         ret
     ..
     index u64
     origins := nt.emptyNodeArray[PointerOrigin]()
-    origin := PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=source, path="", stackSlice=stackSlice, uncertain=uncertain, nullOrigin=source == none && not uncertain && not stackSlice)
+    defer freePointerOrigins(addrof origins)
+    origin := PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=source, path=none, stackSlice=stackSlice, uncertain=uncertain, nullOrigin=source == none && not uncertain && not stackSlice)
     try classifyPointerOrigin(addrof origin)
     try origins.pushRight(ctx.alloc, origin)
-    fact := PointerFact(destination=destination, path=try strgs.copy(path), source=source, stackSlice=stackSlice, uncertain=uncertain, origins=origins)
+    fact := PointerFact(destination=destination, path=path, source=source, stackSlice=stackSlice, uncertain=uncertain, origins=origins)
     if findPointerFact(flow, destination, path, addrof index):
+        previous := try flow.provenance.get(index)
         try flow.provenance.set(index, fact)
+        freePointerOrigins(addrof previous.origins)
     else:
         try flow.provenance.pushRight(ctx.alloc, fact)
     ..
+    origins = nt.emptyNodeArray[PointerOrigin]()
 ..
 
-setPointerOrigins(flow Flow*, destination dclr.Decl*, path str, origins nt.NodeArray[PointerOrigin]) !void:
+setPointerOrigins(flow Flow*, destination dclr.Decl*, path SafetyPathNode*, origins nt.NodeArray[PointerOrigin]) !void:
     if destination == none:
         ret
     ..
     index u64
     storedOrigins := try clonePointerOrigins(origins)
+    defer freePointerOrigins(addrof storedOrigins)
     for i := 0 to storedOrigins.count():
         origin := try storedOrigins.get(i)
         try classifyPointerOrigin(addrof origin)
@@ -1105,18 +1350,21 @@ setPointerOrigins(flow Flow*, destination dclr.Decl*, path str, origins nt.NodeA
             if item.stackSlice: stackSlice = true ..
         ..
     ..
-    fact := PointerFact(destination=destination, path=try strgs.copy(path), source=source, stackSlice=stackSlice, uncertain=uncertain, origins=storedOrigins)
+    fact := PointerFact(destination=destination, path=path, source=source, stackSlice=stackSlice, uncertain=uncertain, origins=storedOrigins)
     if findPointerFact(flow, destination, path, addrof index):
+        previous := try flow.provenance.get(index)
         try flow.provenance.set(index, fact)
+        freePointerOrigins(addrof previous.origins)
     else:
         try flow.provenance.pushRight(ctx.alloc, fact)
     ..
+    storedOrigins = nt.emptyNodeArray[PointerOrigin]()
 ..
 
 pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.NodeArray[PointerOrigin]:
     origins := nt.emptyNodeArray[PointerOrigin]()
     if expression == none || depth > 48:
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
         ret origins
     ..
     match expression as value:
@@ -1124,15 +1372,15 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
         match value.literal as literal:
         case nt.Literal.None:
             if pointerOrSlice(expressionType(expression)):
-                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=false, nullOrigin=true))
+                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=false, nullOrigin=true))
             ..
         else:
             if pointerOrSlice(expressionType(expression)):
-                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
             ..
         ..
     case nt.Expr.Array:
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=true, uncertain=false, nullOrigin=false))
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=true, uncertain=false, nullOrigin=false))
     case nt.Expr.Move:
         origins = try pointerOrigins(a, flow, value.operand, depth + 1)
     case nt.Expr.Try:
@@ -1140,23 +1388,23 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
     case nt.Expr.Named:
         if value.decl != none:
             index u64
-            if findPointerFact(flow, value.decl, "", addrof index):
+            if findPointerFact(flow, value.decl, none, addrof index):
                 origins = try clonePointerOrigins((try flow.provenance.get(index)).origins)
             elif pointerValueType(expressionType(expression)):
                 if globalArrayStorage(value.decl):
-                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=value.decl, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=value.decl, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
                 elif try currentHeaderParameter(a, value.decl):
                     # A pointer formal, including the separately registered
                     # method receiver, denotes caller supplied storage. Keep
                     # that symbolic origin in summaries for call-site
                     # substitution instead of collapsing it to UNKNOWN.
-                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=value.decl, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=value.decl, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
                 else:
                     match value.decl.kind as declarationKind:
                     case dclr.DeclKind.Argument:
-                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=value.decl, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=value.decl, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
                     else:
-                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                     ..
                 ..
             ..
@@ -1173,7 +1421,7 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
                     else:
                         stack = false
                     ..
-                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=addressed.decl, path="", stackSlice=stack, uncertain=false, nullOrigin=false))
+                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=addressed.decl, path=none, stackSlice=stack, uncertain=false, nullOrigin=false))
                 ..
             case nt.Expr.MemberAccess:
                 if pointerValueType(expressionType(addressed.owner)):
@@ -1181,7 +1429,7 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
                 else:
                     root := placeRoot(addressed.owner)
                     if root != none:
-                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=root, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=root, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
                     ..
                 ..
             case nt.Expr.Subscript:
@@ -1190,11 +1438,11 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
                 else:
                     root := placeRoot(addressed.owner)
                     if root != none:
-                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=root, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=root, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
                     ..
                 ..
             else:
-                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
             ..
         elif pointerValueType(expressionType(expression)):
             origins = try pointerOrigins(a, flow, value.operand, depth + 1)
@@ -1203,58 +1451,58 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
         if pointerValueType(expressionType(expression)):
             root := placeRoot(expression)
             fieldPath := try pointerPlacePath(expression)
-            defer fieldPath.free()
             index u64
-            if root != none && not strgs.compare(fieldPath, "!") && findPointerFact(flow, root, fieldPath, addrof index):
+            if root != none && (fieldPath == none || fieldPath.kind != SafetyPathKind.OPAQUE) && findPointerFact(flow, root, fieldPath, addrof index):
                 origins = try clonePointerOrigins((try flow.provenance.get(index)).origins)
-            elif root != none && not strgs.compare(fieldPath, "!"):
+            elif root != none && (fieldPath == none || fieldPath.kind != SafetyPathKind.OPAQUE):
                 match root.kind as rootKind:
                 case dclr.DeclKind.Argument:
                     # A pointer argument may point to an aggregate whose field
                     # contains a pointer. Preserve the receiver-relative field
                     # path; call substitution can resolve it from caller facts.
-                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=root, path=try strgs.copy(fieldPath), stackSlice=false, uncertain=true, nullOrigin=false))
+                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=root, path=fieldPath, stackSlice=false, uncertain=true, nullOrigin=false))
                 else:
                     # Follow only symbolic formal origins through local
                     # aliases. This covers narrowed match bindings and other
                     # receiver aliases without treating arbitrary local
                     # pointers as caller-backed storage.
                     ownerOrigins := try pointerOrigins(a, flow, value.owner, depth + 1)
+                    defer freePointerOrigins(addrof ownerOrigins)
                     for ownerIndex := 0 to ownerOrigins.count():
                         ownerOrigin := try ownerOrigins.get(ownerIndex)
                         if ownerOrigin.kind == PointerOriginKind.PARAMETER && (try currentHeaderParameter(a, ownerOrigin.source)):
-                            fullPath := try joinPointerPlacePaths(ownerOrigin.path, fieldPath)
+                            fullPath := try joinSafetyPaths(ownerOrigin.path, fieldPath)
                             try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=ownerOrigin.source, path=move fullPath, stackSlice=false, uncertain=true, nullOrigin=false))
                         ..
                     ..
                     if origins.count() == 0:
-                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                     ..
                 ..
             else:
-                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
             ..
         ..
     case nt.Expr.Subscript:
         if pointerValueType(expressionType(expression)):
             root := placeRoot(expression)
             fieldPath := try pointerPlacePath(expression)
-            defer fieldPath.free()
             index u64
             if root != none && findPointerFact(flow, root, fieldPath, addrof index):
                 origins = try clonePointerOrigins((try flow.provenance.get(index)).origins)
             else:
                 ownerOrigins := try pointerOrigins(a, flow, value.owner, depth + 1)
+                defer freePointerOrigins(addrof ownerOrigins)
                 for i := 0 to ownerOrigins.count():
                     ownerOrigin := try ownerOrigins.get(i)
                     if ownerOrigin.kind == PointerOriginKind.PARAMETER:
-                        path := try strgs.concat(ownerOrigin.path, "[*]")
-                        origin := PointerOrigin(kind=PointerOriginKind.PARAMETER, source=ownerOrigin.source, path=move path, stackSlice=false, uncertain=ownerOrigin.uncertain, nullOrigin=false)
+                        path := try newSafetyPath(ownerOrigin.path, SafetyPathKind.INDEX_WILDCARD, none)
+                        origin := PointerOrigin(kind=PointerOriginKind.PARAMETER, source=ownerOrigin.source, path=path, stackSlice=false, uncertain=ownerOrigin.uncertain, nullOrigin=false)
                         try addPointerOrigin(addrof origins, origin)
                     ..
                 ..
                 if origins.count() == 0:
-                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                 ..
             ..
         ..
@@ -1263,14 +1511,14 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
             if gl.SAFETY_FEATURES_ENABLED && value.operation == "inttoptr" && value.args.count() == 1:
                 origins = try addressOrigins(a, flow, try value.args.get(0), depth + 1)
                 if origins.count() == 0:
-                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                 ..
             else:
                 effect := try inlineLLVMOriginEffect(value.operation, value.type, value.args)
                 if effect.kind == InlineLLVMOriginKind.ALIAS_ARGUMENT || effect.kind == InlineLLVMOriginKind.DERIVED_ARGUMENT:
                     origins = try pointerOrigins(a, flow, try value.args.get(effect.argumentIndex), depth + 1)
                 else:
-                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                 ..
             ..
         ..
@@ -1281,10 +1529,11 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
             ..
             if pointerOrSlice(expressionType(value.right)):
                 right := try pointerOrigins(a, flow, value.right, depth + 1)
+                defer freePointerOrigins(addrof right)
                 try unionPointerOrigins(addrof origins, right)
             ..
             if origins.count() == 0:
-                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
             ..
         ..
     case nt.Expr.DirectCall:
@@ -1304,18 +1553,22 @@ pointerOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
     case nt.Expr.IndirectCall:
         if value.callKind == nt.CallKind.ProtoImplBorrow:
             origins = try pointerProtoImplementationBorrowOrigins(a, flow, callReceiver(value.owner), depth + 1)
+        elif value.callKind == nt.CallKind.ProtoViewBorrow:
+            origins = try pointerPrototypeViewOrigins(a, flow, callReceiver(value.owner), depth + 1)
         else:
             origins = try pointerCallOrigins(a, flow, value.target, value.args, callReceiver(value.owner), value.typeArgs, depth + 1)
         ..
     case nt.Expr.TemplatedIndirectCall:
         if value.callKind == nt.CallKind.ProtoImplBorrow:
             origins = try pointerProtoImplementationBorrowOrigins(a, flow, callReceiver(value.owner), depth + 1)
+        elif value.callKind == nt.CallKind.ProtoViewBorrow:
+            origins = try pointerPrototypeViewOrigins(a, flow, callReceiver(value.owner), depth + 1)
         else:
             origins = try pointerCallOrigins(a, flow, value.target, value.args, callReceiver(value.owner), value.typeArgs, depth + 1)
         ..
     else:
         if pointerOrSlice(expressionType(expression)):
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
         ..
     ..
     ret origins
@@ -1355,10 +1608,10 @@ addressOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
     case nt.Expr.Named:
         if value.decl != none:
             index u64
-            if findPointerFact(flow, value.decl, "", addrof index):
+            if findPointerFact(flow, value.decl, none, addrof index):
                 origins = try clonePointerOrigins((try flow.provenance.get(index)).origins)
             elif integerAddressType(expressionType(expression), 0) && try isCurrentParameter(a, value.decl):
-                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.ADDRESS_PARAMETER, source=value.decl, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.ADDRESS_PARAMETER, source=value.decl, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
             ..
         ..
     case nt.Expr.InlineLLVM:
@@ -1370,7 +1623,9 @@ addressOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
         # can still be out of bounds; this fact is only about provenance and
         # lifetime, not dereference validity.
         left := try addressOrigins(a, flow, value.left, depth + 1)
+        defer freePointerOrigins(addrof left)
         right := try addressOrigins(a, flow, value.right, depth + 1)
+        defer freePointerOrigins(addrof right)
         try unionPointerOrigins(addrof origins, left)
         try unionPointerOrigins(addrof origins, right)
     case nt.Expr.DirectCall:
@@ -1390,7 +1645,7 @@ addressOrigins(a Analyzer*, flow Flow*, expression nt.Expr*, depth u64) !$nt.Nod
 pointerConstructorOrigins(a Analyzer*, flow Flow*, declaration dclr.Decl*, arguments nt.NodeArray[nt.Expr*], depth u64) !$nt.NodeArray[PointerOrigin]:
     origins := nt.emptyNodeArray[PointerOrigin]()
     if declaration == none || depth > 48:
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
         ret origins
     ..
     fields dclr.DeclArray
@@ -1398,7 +1653,7 @@ pointerConstructorOrigins(a Analyzer*, flow Flow*, declaration dclr.Decl*, argum
     case dclr.DeclKind.Struct: fields = kind.fields
     case dclr.DeclKind.UnionVariant: fields = kind.fields
     else:
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
         ret origins
     ..
     for i := 0 to arguments.count():
@@ -1427,6 +1682,7 @@ pointerConstructorOrigins(a Analyzer*, flow Flow*, declaration dclr.Decl*, argum
                 else: value = argument
                 ..
                 fieldOrigins := try pointerOrigins(a, flow, value, depth + 1)
+                defer freePointerOrigins(addrof fieldOrigins)
                 try unionPointerOrigins(addrof origins, fieldOrigins)
             ..
         else:
@@ -1434,19 +1690,29 @@ pointerConstructorOrigins(a Analyzer*, flow Flow*, declaration dclr.Decl*, argum
         ..
     ..
     if origins.count() == 0:
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
+    ..
+    ret origins
+..
+
+pointerPrototypeViewOrigins(a Analyzer*, flow Flow*, receiver nt.Expr*, depth u64) !$nt.NodeArray[PointerOrigin]:
+    if pointerValueType(expressionType(receiver)):
+        ret try pointerOrigins(a, flow, receiver, depth)
+    ..
+    root := placeRoot(receiver)
+    origins := nt.emptyNodeArray[PointerOrigin]()
+    if root != none && (try localStorage(root)):
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.LOCAL, source=root, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
     ..
     ret origins
 ..
 
 pointerProtoImplementationBorrowOrigins(a Analyzer*, flow Flow*, receiver nt.Expr*, depth u64) !$nt.NodeArray[PointerOrigin]:
     origins := try pointerOrigins(a, flow, receiver, depth)
-    # implBorrow may point into an inline implementation stored in the
-    # prototype receiver or through the prototype's borrowed data pointer.
-    # Preserve the receiver-backed possibility while retaining an unresolved
-    # alternative until the prototype representation's inline/borrowed state
-    # is tracked flow-sensitively.
-    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+    if origins.count() == 0 && isOwned(expressionType(receiver)):
+        freePointerOrigins(addrof origins)
+        origins = try pointerPrototypeViewOrigins(a, flow, receiver, depth)
+    ..
     ret origins
 ..
 
@@ -1473,6 +1739,7 @@ localStorage(declaration dclr.Decl*) !bool:
 
 pointerSource(a Analyzer*, flow Flow*, expression nt.Expr*, source dclr.Decl**, stackSlice bool*, uncertain bool*) !bool:
     origins := try pointerOrigins(a, flow, expression, 0)
+    defer freePointerOrigins(addrof origins)
     if origins.count() == 0:
         ret false
     ..
@@ -1583,23 +1850,23 @@ addReturnedParameter(summary PointerSummary*, parameter dclr.Decl*) !void:
     ..
 ..
 
-addReturnedParameterPath(summary PointerSummary*, parameter dclr.Decl*, path str) !void:
+addReturnedParameterPath(summary PointerSummary*, parameter dclr.Decl*, path SafetyPathNode*) !void:
     if parameter == none:
         ret
     ..
     # Keep paths precise through ordinary nesting, then widen descendants to
     # a single wildcard so recursive return summaries reach a fixed point.
     normalizedPath := path
-    if path.countBytes() > 24:
-        normalizedPath = "[*]"
+    if safetyPathTextLength(path) > 24:
+        normalizedPath = try newSafetyPath(none, SafetyPathKind.INDEX_WILDCARD, none)
     ..
     for i := 0 to summary.returnedParameterPaths.count():
         prior := try summary.returnedParameterPaths.get(i)
-        if prior.parameter == parameter && strgs.compare(prior.path, normalizedPath):
+        if prior.parameter == parameter && sameSafetyPath(prior.path, normalizedPath):
             ret
         ..
     ..
-    try summary.returnedParameterPaths.pushRight(ctx.alloc, ReturnedParameterPath(parameter=parameter, path=try strgs.copy(normalizedPath)))
+    try summary.returnedParameterPaths.pushRight(ctx.alloc, ReturnedParameterPath(parameter=parameter, path=normalizedPath))
 ..
 
 pointerOriginClass(source dclr.Decl*, stackSlice bool) !u8:
@@ -1618,6 +1885,44 @@ samePointerSummaryTarget(summary PointerSummary, function dclr.Decl*) bool:
         ret false
     ..
     ret summary.function.sourceHeader == function.sourceHeader
+..
+
+sameSummaryWorkTarget(left dclr.Decl*, right dclr.Decl*) bool:
+    ret left == right
+..
+
+recordPointerSummaryDependency(a Analyzer*, callee dclr.Decl*) !void:
+    if a.currentPointerSummary == none || callee == none:
+        ret
+    ..
+    for i := 0 to a.currentPointerSummaryDependencies.count():
+        if try a.currentPointerSummaryDependencies.get(i) == callee:
+            ret
+        ..
+    ..
+    try a.currentPointerSummaryDependencies.pushRight(ctx.alloc, callee)
+..
+
+enqueuePointerSummaryCallers(a Analyzer*, works nt.NodeArray[PointerSummaryWork], queue nt.NodeArray[u64]*, queued nt.NodeArray[bool]*, changedFunction dclr.Decl*) !void:
+    for workIndex := 0 to works.count():
+        work := try works.get(workIndex)
+        dependsOnChangedFunction := false
+        for dependencyIndex := 0 to work.dependencies.count():
+            dependency := try work.dependencies.get(dependencyIndex)
+            if sameSummaryWorkTarget(dependency, changedFunction):
+                dependsOnChangedFunction = true
+                break
+            ..
+        ..
+        if not dependsOnChangedFunction:
+            continue
+        ..
+        if try queued.get(workIndex):
+            continue
+        ..
+        try queue.pushRight(ctx.alloc, workIndex)
+        try queued.set(workIndex, true)
+    ..
 ..
 
 sameSpecialization(summary PointerSummary, function dclr.Decl*, typeArgs nt.NodeArray[nt.Type*]) !bool:
@@ -1680,22 +1985,6 @@ callExpressionReceiver(expression nt.Expr*) nt.Expr*:
     ..
 ..
 
-joinPointerPlacePaths(base str, relative str) !$str:
-    wildcardIndex, wildcardErr := strgs.find(base, "[*]")
-    if wildcardErr.ok():
-        ret try strgs.copy("[*]")
-    ..
-    if base.countBytes() == 0: ret try strgs.copy(relative) ..
-    if relative.countBytes() == 0: ret try strgs.copy(base) ..
-    first := strgs.byteAt(relative, 0)
-    if first == `.` || first == `-` || first == `[`:
-        ret try strgs.concat(base, relative)
-    ..
-    withSeparator := try strgs.concat(base, ".")
-    defer withSeparator.free()
-    ret try strgs.concat(withSeparator, relative)
-..
-
 callReceiverFormalIndex(function dclr.Decl*, index u64*) !bool:
     if function == none || function.receiverDecl == none || function.sourceHeader == none:
         ret false
@@ -1716,6 +2005,7 @@ callReceiverFormalIndex(function dclr.Decl*, index u64*) !bool:
 
 pointerCallSource(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.NodeArray[nt.Expr*], source dclr.Decl**, stackSlice bool*, uncertain bool*) !bool:
     if function == none: ret false ..
+    try recordPointerSummaryDependency(a, function)
     # Return-origin summaries are recorded during the destructor inventory
     # traversal. Resolve the formal parameter to the actual call argument.
     for i := 0 to a.pointerSummaries.count():
@@ -1845,9 +2135,10 @@ pointerCallSource(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.Nod
 pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.NodeArray[nt.Expr*], receiver nt.Expr*, typeArgs nt.NodeArray[nt.Type*], depth u64) !$nt.NodeArray[PointerOrigin]:
     origins := nt.emptyNodeArray[PointerOrigin]()
     if function == none || depth > 48:
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
         ret origins
     ..
+    try recordPointerSummaryDependency(a, function)
     foundSummary := false
     for i := 0 to a.pointerSummaries.count():
         summary := try a.pointerSummaries.get(i)
@@ -1856,29 +2147,29 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
         ..
         foundSummary = true
         if summary.returnsStackStorage:
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=summary.stackSource, path="", stackSlice=true, uncertain=false, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=summary.stackSource, path=none, stackSlice=true, uncertain=false, nullOrigin=false))
         ..
         if summary.returnsGlobalStorage:
             # A certain origin with no declaration denotes known static storage.
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
         ..
         if summary.returnsAllocation:
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.ALLOCATION, source=summary.function, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.ALLOCATION, source=summary.function, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
         ..
         if summary.returnsExternalStorage:
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.EXTERNAL, source=none, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.EXTERNAL, source=none, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
         ..
         if summary.returnsNull:
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=false, nullOrigin=true))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=false, nullOrigin=true))
         ..
         if summary.returnsForwardedUnknown:
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.FORWARDED_UNKNOWN, source=function, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.FORWARDED_UNKNOWN, source=function, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
         ..
         if summary.unknownOrigin:
             # The summary's own return site owns the unresolved-origin
             # diagnostic. Preserve the uncertainty for later escape checks,
             # while marking it as already reported when it is forwarded.
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.FORWARDED_UNKNOWN, source=function, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.FORWARDED_UNKNOWN, source=function, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
         ..
         if function.sourceHeader != none:
             for returnedIndex := 0 to summary.returnedParameters.count():
@@ -1886,6 +2177,7 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
                 resolved := false
                 if function.receiverDecl == returnedParameter && receiver != none:
                     actual := try pointerReceiverStorageOrigins(a, flow, receiver)
+                    defer freePointerOrigins(addrof actual)
                     try unionPointerOrigins(addrof origins, actual)
                     resolved = true
                 ..
@@ -1899,8 +2191,9 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
                             actualExpr := try callActualArgument(function, j, arguments, receiver)
                             if actualExpr != none:
                                 actual := try callArgumentOrigins(a, flow, formal.type, actualExpr, depth + 1)
+                                defer freePointerOrigins(addrof actual)
                                 if actual.count() == 0:
-                                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                                 elif integerAddressType(formal.type, 0):
                                     # A pointer reconstructed from an integer
                                     # address has already been diagnosed at
@@ -1911,7 +2204,7 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
                                     for actualIndex := 0 to actual.count():
                                         actualOrigin := try actual.get(actualIndex)
                                         if actualOrigin.kind == PointerOriginKind.ADDRESS_PARAMETER && actualOrigin.uncertain:
-                                            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.FORWARDED_UNKNOWN, source=function, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+                                            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.FORWARDED_UNKNOWN, source=function, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
                                         else:
                                             try addPointerOrigin(addrof origins, actualOrigin)
                                         ..
@@ -1928,7 +2221,7 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
                     ..
                 ..
                 if not resolved:
-                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                 ..
             ..
             for pathIndex := 0 to summary.returnedParameterPaths.count():
@@ -1937,19 +2230,17 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
                 if function.receiverDecl == returnedPath.parameter && receiver != none:
                     root := placeRoot(receiver)
                     basePath := try pointerPlacePath(receiver)
-                    defer basePath.free()
-                    fullPath := try joinPointerPlacePaths(basePath, returnedPath.path)
-                    defer fullPath.free()
+                    fullPath := try joinSafetyPaths(basePath, returnedPath.path)
                     factIndex u64
-                    if root != none && not strgs.compare(fullPath, "!") && findPointerFact(flow, root, fullPath, addrof factIndex):
+                    if root != none && (fullPath == none || fullPath.kind != SafetyPathKind.OPAQUE) && findPointerFact(flow, root, fullPath, addrof factIndex):
                         fact := try flow.provenance.get(factIndex)
                         try unionPointerOrigins(addrof origins, fact.origins)
-                    elif root != none && not strgs.compare(fullPath, "!") && isGlobalStorage(root):
-                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.STATIC, source=root, path=try strgs.copy(fullPath), stackSlice=false, uncertain=false, nullOrigin=false))
-                    elif root != none && not strgs.compare(fullPath, "!") && callerAggregateParameter(root):
-                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=root, path=try strgs.copy(fullPath), stackSlice=false, uncertain=true, nullOrigin=false))
+                    elif root != none && (fullPath == none || fullPath.kind != SafetyPathKind.OPAQUE) && isGlobalStorage(root):
+                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.STATIC, source=root, path=fullPath, stackSlice=false, uncertain=false, nullOrigin=false))
+                    elif root != none && (fullPath == none || fullPath.kind != SafetyPathKind.OPAQUE) && callerAggregateParameter(root):
+                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=root, path=fullPath, stackSlice=false, uncertain=true, nullOrigin=false))
                     else:
-                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                     ..
                     resolved = true
                 ..
@@ -1963,19 +2254,17 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
                             actual := try callActualArgument(function, j, arguments, receiver)
                             root := placeRoot(actual)
                             basePath := try pointerPlacePath(actual)
-                            defer basePath.free()
-                            fullPath := try joinPointerPlacePaths(basePath, returnedPath.path)
-                            defer fullPath.free()
+                            fullPath := try joinSafetyPaths(basePath, returnedPath.path)
                             factIndex u64
-                            if root != none && not strgs.compare(fullPath, "!") && findPointerFact(flow, root, fullPath, addrof factIndex):
+                            if root != none && (fullPath == none || fullPath.kind != SafetyPathKind.OPAQUE) && findPointerFact(flow, root, fullPath, addrof factIndex):
                                 fact := try flow.provenance.get(factIndex)
                                 try unionPointerOrigins(addrof origins, fact.origins)
-                            elif root != none && not strgs.compare(fullPath, "!") && isGlobalStorage(root):
-                                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.STATIC, source=root, path=try strgs.copy(fullPath), stackSlice=false, uncertain=false, nullOrigin=false))
-                            elif root != none && not strgs.compare(fullPath, "!") && callerAggregateParameter(root):
-                                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=root, path=try strgs.copy(fullPath), stackSlice=false, uncertain=true, nullOrigin=false))
+                            elif root != none && (fullPath == none || fullPath.kind != SafetyPathKind.OPAQUE) && isGlobalStorage(root):
+                                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.STATIC, source=root, path=fullPath, stackSlice=false, uncertain=false, nullOrigin=false))
+                            elif root != none && (fullPath == none || fullPath.kind != SafetyPathKind.OPAQUE) && callerAggregateParameter(root):
+                                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=root, path=fullPath, stackSlice=false, uncertain=true, nullOrigin=false))
                             else:
-                                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                                try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                             ..
                             if actual != none:
                                 resolved = true
@@ -1987,14 +2276,14 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
                     ..
                 ..
                 if not resolved:
-                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                    try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                 ..
             ..
         elif summary.returnedParameters.count() > 0 || summary.returnedParameterPaths.count() > 0:
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
         ..
         if summary.ambiguous && not summary.unknownOrigin && not summary.returnsStackStorage && not summary.returnsGlobalStorage && not summary.returnsAllocation && not summary.returnsExternalStorage && not summary.returnsNull && summary.returnedParameters.count() == 0 && summary.returnedParameterPaths.count() == 0:
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
         ..
     ..
     if not foundSummary && function.externalName != "":
@@ -2006,13 +2295,13 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
             externalOwnedResult = false
         ..
         if externalOwnedResult:
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.ALLOCATION, source=function, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.ALLOCATION, source=function, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
         else:
             # An opaque external result is modeled as external storage, with
             # each pointer argument retained as a possible returned alias.
             # This preserves local argument provenance without treating every
             # foreign pointer result as an unknown stack address.
-            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.EXTERNAL, source=none, path="", stackSlice=false, uncertain=false, nullOrigin=false))
+            try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.EXTERNAL, source=none, path=none, stackSlice=false, uncertain=false, nullOrigin=false))
             if function.sourceHeader != none:
                 for i := 0 to function.sourceHeader.fields.count():
                     match try function.sourceHeader.fields.get(i) as formal:
@@ -2021,6 +2310,7 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
                             actualExpr := try callActualArgument(function, i, arguments, receiver)
                             if actualExpr != none:
                                 actual := try callArgumentOrigins(a, flow, formal.type, actualExpr, depth + 1)
+                                    defer freePointerOrigins(addrof actual)
                                 try unionPointerOrigins(addrof origins, actual)
                             ..
                         ..
@@ -2031,7 +2321,7 @@ pointerCallOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, arguments nt.No
             ..
         ..
     elif not foundSummary || origins.count() == 0:
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
     ..
     ret origins
 ..
@@ -2057,21 +2347,20 @@ instantiateStoredPointerOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, fa
             actual := receiver
             if actual != none:
                 actualOrigins := try pointerOrigins(a, flow, actual, 1)
-                if origin.path.countBytes() == 0:
+                defer freePointerOrigins(addrof actualOrigins)
+                if origin.path == none:
                     try unionPointerOrigins(addrof output, actualOrigins)
                     matched = true
                 else:
                     root := placeRoot(actual)
                     basePath := try pointerPlacePath(actual)
-                    defer basePath.free()
-                    fullPath := try joinPointerPlacePaths(basePath, origin.path)
-                    defer fullPath.free()
+                    fullPath := try joinSafetyPaths(basePath, origin.path)
                     storedIndex u64
                     if root != none && findPointerFact(flow, root, fullPath, addrof storedIndex):
                         try unionPointerOrigins(addrof output, (try flow.provenance.get(storedIndex)).origins)
                         matched = true
                     elif root != none && isGlobalStorage(root):
-                        try addPointerOrigin(addrof output, PointerOrigin(kind=PointerOriginKind.STATIC, source=root, path=try strgs.copy(fullPath), stackSlice=false, uncertain=false, nullOrigin=false))
+                        try addPointerOrigin(addrof output, PointerOrigin(kind=PointerOriginKind.STATIC, source=root, path=fullPath, stackSlice=false, uncertain=false, nullOrigin=false))
                         matched = true
                     ..
                 ..
@@ -2085,25 +2374,24 @@ instantiateStoredPointerOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, fa
                         formalIndex = i
                         actual := try callActualArgument(function, i, arguments, receiver)
                         if actual != none:
-                            if origin.path.countBytes() == 0:
+                            if origin.path == none:
                                 actualOrigins := try callArgumentOrigins(a, flow, formal.type, actual, 1)
+                                defer freePointerOrigins(addrof actualOrigins)
                                 try unionPointerOrigins(addrof output, actualOrigins)
                                 matched = actualOrigins.count() > 0
                             else:
                                 root := placeRoot(actual)
                                 basePath := try pointerPlacePath(actual)
-                                defer basePath.free()
-                                fullPath := try joinPointerPlacePaths(basePath, origin.path)
-                                defer fullPath.free()
+                                fullPath := try joinSafetyPaths(basePath, origin.path)
                                 storedIndex u64
                                 if root != none && findPointerFact(flow, root, fullPath, addrof storedIndex):
                                     try unionPointerOrigins(addrof output, (try flow.provenance.get(storedIndex)).origins)
                                     matched = true
                                 elif root != none && isGlobalStorage(root):
-                                    try addPointerOrigin(addrof output, PointerOrigin(kind=PointerOriginKind.STATIC, source=root, path=try strgs.copy(fullPath), stackSlice=false, uncertain=false, nullOrigin=false))
+                                    try addPointerOrigin(addrof output, PointerOrigin(kind=PointerOriginKind.STATIC, source=root, path=fullPath, stackSlice=false, uncertain=false, nullOrigin=false))
                                     matched = true
                                 elif root != none && callerAggregateParameter(root):
-                                    try addPointerOrigin(addrof output, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=root, path=try strgs.copy(fullPath), stackSlice=false, uncertain=true, nullOrigin=false))
+                                    try addPointerOrigin(addrof output, PointerOrigin(kind=PointerOriginKind.PARAMETER, source=root, path=fullPath, stackSlice=false, uncertain=true, nullOrigin=false))
                                     matched = true
                                 ..
                             ..
@@ -2116,7 +2404,7 @@ instantiateStoredPointerOrigins(a Analyzer*, flow Flow*, function dclr.Decl*, fa
             ..
         ..
         if not matched:
-            try addPointerOrigin(addrof output, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+            try addPointerOrigin(addrof output, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
         ..
     ..
     ret output
@@ -2127,6 +2415,7 @@ applyPointerStoreCall(a Analyzer*, flow Flow*, expression nt.Expr*) !void:
     if function == none:
         ret
     ..
+    try recordPointerSummaryDependency(a, function)
     receiver := callExpressionReceiver(expression)
     arguments := callArguments(expression)
     typeArgs := callTypeArguments(expression)
@@ -2146,10 +2435,9 @@ applyPointerStoreCall(a Analyzer*, flow Flow*, expression nt.Expr*) !void:
                 root := placeRoot(receiver)
                 if root != none:
                     basePath := try pointerPlacePath(receiver)
-                    defer basePath.free()
-                    fullPath := try joinPointerPlacePaths(basePath, store.path)
-                    defer fullPath.free()
+                    fullPath := try joinSafetyPaths(basePath, store.path)
                     origins := try instantiateStoredPointerOrigins(a, flow, function, store, arguments, receiver)
+                    defer freePointerOrigins(addrof origins)
                     if origins.count() > 0:
                         try setPointerOrigins(flow, root, fullPath, origins)
                     ..
@@ -2166,10 +2454,9 @@ applyPointerStoreCall(a Analyzer*, flow Flow*, expression nt.Expr*) !void:
                             continue
                         ..
                         basePath := try pointerPlacePath(actual)
-                        defer basePath.free()
-                        fullPath := try joinPointerPlacePaths(basePath, store.path)
-                        defer fullPath.free()
+                        fullPath := try joinSafetyPaths(basePath, store.path)
                         origins := try instantiateStoredPointerOrigins(a, flow, function, store, arguments, receiver)
+                        defer freePointerOrigins(addrof origins)
                         if origins.count() > 0:
                             try setPointerOrigins(flow, root, fullPath, origins)
                         ..
@@ -2293,12 +2580,13 @@ inlineLLVMArgumentMayEscape(operation str, arguments nt.NodeArray[nt.Expr*], arg
     ret true
 ..
 
-recordPointerValue(a Analyzer*, flow Flow*, destination dclr.Decl*, path str, value nt.Expr*, destinationType nt.Type*) !void:
+recordPointerValue(a Analyzer*, flow Flow*, destination dclr.Decl*, path SafetyPathNode*, value nt.Expr*, destinationType nt.Type*) !void:
     if destination == none:
         ret
     ..
     origins := nt.emptyNodeArray[PointerOrigin]()
-    if pointerOrSlice(destinationType):
+    defer freePointerOrigins(addrof origins)
+    if pointerOrSlice(destinationType) || nt.isPrototypeValue(destinationType, 0):
         origins = try pointerOrigins(a, flow, value, 0)
     elif integerAddressType(destinationType, 0):
         origins = try addressOrigins(a, flow, value, 0)
@@ -2308,10 +2596,10 @@ recordPointerValue(a Analyzer*, flow Flow*, destination dclr.Decl*, path str, va
     else:
         ret
     ..
-    if strgs.compare(path, "!"):
+    if path != none && path.kind == SafetyPathKind.OPAQUE:
         origins = nt.emptyNodeArray[PointerOrigin]()
-        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
-    elif strgs.compare(path, "[*]"):
+        try addPointerOrigin(addrof origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
+    elif path != none && path.parent == none && path.kind == SafetyPathKind.INDEX_WILDCARD:
         index u64
         if findPointerFact(flow, destination, path, addrof index):
             previous := try flow.provenance.get(index)
@@ -2340,12 +2628,13 @@ recordAliasedPointerStore(a Analyzer*, flow Flow*, destination nt.Expr*, value n
         ret
     ..
     path := try pointerPlacePath(destination)
-    defer path.free()
-    if strgs.compare(path, "!"):
+    if path != none && path.kind == SafetyPathKind.OPAQUE:
         ret
     ..
     baseOrigins := try pointerOrigins(a, flow, base, 0)
+    defer freePointerOrigins(addrof baseOrigins)
     storedOrigins := nt.emptyNodeArray[PointerOrigin]()
+    defer freePointerOrigins(addrof storedOrigins)
     if pointerValueType(expressionType(destination)):
         storedOrigins = try pointerOrigins(a, flow, value, 0)
     elif integerAddressType(expressionType(destination), 0):
@@ -2358,8 +2647,7 @@ recordAliasedPointerStore(a Analyzer*, flow Flow*, destination nt.Expr*, value n
         if baseOrigin.kind != PointerOriginKind.PARAMETER && baseOrigin.kind != PointerOriginKind.ALLOCATION && baseOrigin.kind != PointerOriginKind.LOCAL:
             continue
         ..
-        fullPath := try joinPointerPlacePaths(baseOrigin.path, path)
-        defer fullPath.free()
+        fullPath := try joinSafetyPaths(baseOrigin.path, path)
         if baseOrigin.source != none:
             try setPointerOrigins(flow, baseOrigin.source, fullPath, storedOrigins)
         ..
@@ -2367,13 +2655,16 @@ recordAliasedPointerStore(a Analyzer*, flow Flow*, destination nt.Expr*, value n
 ..
 
 checkPointerEscape(a Analyzer*, flow Flow*, expression nt.Expr*, returnPosition org.FilePos) !void:
-    if not pointerOrSlice(expressionType(expression)):
+    valueType := expressionType(expression)
+    borrowedPrototype := nt.isPrototypeValue(valueType, 0) && not isOwned(valueType)
+    if not pointerOrSlice(valueType) && not borrowedPrototype:
         ret
     ..
     if gl.SAFETY_FEATURES_ENABLED && callerAggregatePointerProjection(expression):
         ret
     ..
     origins := try pointerOrigins(a, flow, expression, 0)
+    defer freePointerOrigins(addrof origins)
     hasLocal := false
     hasOther := false
     hasUnknown := false
@@ -2427,7 +2718,11 @@ checkPointerEscape(a Analyzer*, flow Flow*, expression nt.Expr*, returnPosition 
             related = a.file
             relatedPosition = localSource.sourcePos
         ..
-        try diagnoseRelated(a, "POINTER_LOCAL_ESCAPE", "return value may point into storage owned by this function", returnPosition, related, relatedPosition, true)
+        if borrowedPrototype:
+            try diagnoseRelated(a, "PROTO_BORROW_ESCAPE", "returned proto borrows storage owned by this function", returnPosition, related, relatedPosition, false)
+        else:
+            try diagnoseRelated(a, "POINTER_LOCAL_ESCAPE", "return value may point into storage owned by this function", returnPosition, related, relatedPosition, true)
+        ..
     elif hasUnknown:
         if gl.SAFETY_FEATURES_ENABLED:
             if hasUnresolvedParameterContent:
@@ -2458,6 +2753,7 @@ checkPointerStoreEscape(a Analyzer*, flow Flow*, destination nt.Expr*, expressio
         ret
     ..
     origins := try pointerOrigins(a, flow, expression, 0)
+    defer freePointerOrigins(addrof origins)
     hasLocal := false
     hasOther := false
     hasUnknown := false
@@ -2556,6 +2852,7 @@ checkPointerCallEscape(a Analyzer*, flow Flow*, function dclr.Decl*, parameterIn
         ret
     ..
     origins := try pointerOrigins(a, flow, argument, 0)
+    defer freePointerOrigins(addrof origins)
     hasLocal := false
     hasOther := false
     hasUnknown := false
@@ -2659,7 +2956,7 @@ trackedType(a Analyzer*, value nt.Type*, depth u64) bool:
     if value == none || depth > 32: ret false ..
     match value as kind:
     case nt.Type.Owned:
-        ret trackedType(a, kind.ofType, depth + 1)
+        ret nt.isPrototypeValue(kind.ofType, 0) || trackedType(a, kind.ofType, depth + 1)
     case nt.Type.Throwing:
         ret trackedType(a, kind.ofType, depth + 1)
     case nt.Type.Templated:
@@ -2684,6 +2981,61 @@ isOwned(value nt.Type*) bool:
     match value as kind:
     case nt.Type.Owned: ret true
     else: ret false
+    ..
+..
+
+# True only when a value can carry borrowed storage. Constructor summaries use
+# this to avoid treating ordinary scalar fields (for example a bool copied
+# from a parameter) as borrowed fields of the returned aggregate.
+typeMayContainBorrowedData(value nt.Type*, depth u64) !bool:
+    if value == none || depth > 32: ret false ..
+    match value as kind:
+    case nt.Type.Pointer: ret true
+    case nt.Type.Slice: ret true
+    case nt.Type.Owned: ret false
+    case nt.Type.Throwing: ret try typeMayContainBorrowedData(kind.ofType, depth + 1)
+    case nt.Type.Templated: ret try typeMayContainBorrowedData(kind.owner, depth + 1)
+    case nt.Type.Named:
+        if kind.primitive == nt.PrimitiveType.String: ret true ..
+        if kind.decl == none: ret false ..
+        match kind.decl.kind as declaration:
+        case dclr.DeclKind.Alias:
+            ret try typeMayContainBorrowedData(declaration.target, depth + 1)
+        case dclr.DeclKind.Struct:
+            for i := 0 to declaration.fields.count():
+                fieldDecl := try declaration.fields.get(i)
+                match fieldDecl.kind as field:
+                case dclr.DeclKind.Field:
+                    if try typeMayContainBorrowedData(field.type, depth + 1): ret true ..
+                else:
+                    continue
+                ..
+            ..
+            ret false
+        case dclr.DeclKind.Union:
+            for i := 0 to declaration.variants.count():
+                variantDecl := try declaration.variants.get(i)
+                match variantDecl.kind as variant:
+                case dclr.DeclKind.UnionVariant:
+                    for j := 0 to variant.fields.count():
+                        fieldDecl := try variant.fields.get(j)
+                        match fieldDecl.kind as field:
+                        case dclr.DeclKind.Field:
+                            if try typeMayContainBorrowedData(field.type, depth + 1): ret true ..
+                        else:
+                            continue
+                        ..
+                    ..
+                else:
+                    continue
+                ..
+            ..
+            ret false
+        else:
+            ret false
+        ..
+    else:
+        ret false
     ..
 ..
 
@@ -2786,6 +3138,7 @@ expressionType(expression nt.Expr*) nt.Type*:
     case nt.Expr.VarDef: ret value.type
     case nt.Expr.VarDefAssign: ret value.type
     case nt.Expr.VarDefAssignDestructure: ret value.type
+    case nt.Expr.TypeInfo: ret value.type
     case nt.Expr.Sizeof: ret value.type
     case nt.Expr.Unary: ret value.type
     case nt.Expr.Move: ret value.type
@@ -2861,6 +3214,15 @@ diagnoseRelated(a Analyzer*, code str, message str, position org.FilePos, relate
     ..
     for i := 0 to a.diagnostics.count():
         prior := try a.diagnostics.get(i)
+        samePrimary := prior.file == a.file && prior.code == code && prior.org.position.line == position.line && prior.org.position.column == position.column
+        if samePrimary && (code == "OWNERSHIP_LEAK" || code == "OWNERSHIP_AMBIGUOUS_LEAK"):
+            if prior.relatedFile == relatedFile && prior.relatedPos.line == relatedPos.line && prior.relatedPos.column == relatedPos.column:
+                ret
+            ..
+            try comperr.addRelatedLocation(addrof prior, relatedFile, relatedPos)
+            try a.diagnostics.set(i, move prior)
+            ret
+        ..
         if prior.code == code && prior.org.position.line == position.line && prior.org.position.column == position.column && prior.relatedFile == relatedFile && prior.relatedPos.line == relatedPos.line && prior.relatedPos.column == relatedPos.column:
             ret
         ..
@@ -2870,8 +3232,13 @@ diagnoseRelated(a Analyzer*, code str, message str, position org.FilePos, relate
     diagnostic := comperr.CompErr(
         file=a.file,
         org=org.Origin(filePath=a.file.path, position=position),
+        spanLength=0,
+        hasSourceSpan=false,
+        sourceStart=0,
+        sourceEnd=0,
         relatedFile=relatedFile,
         relatedPos=relatedPos,
+        relatedMore=none,
         code=code,
         msg=message,
         help="",
@@ -2971,9 +3338,19 @@ isDestructor(a Analyzer*, declaration dclr.Decl*) bool:
     for i := 0 to a.destructorMethods.count():
         method dclr.Decl*
         unsafe: method = a.destructorMethods.data[i] ..
-        if method == declaration: ret true ..
+        if sameSafetyDeclaration(method, declaration): ret true ..
     ..
     ret false
+..
+
+sameSafetyDeclaration(left dclr.Decl*, right dclr.Decl*) bool:
+    if left == right: ret true ..
+    if left == none || right == none || left.id != right.id:
+        ret false
+    ..
+    if left.module == right.module: ret true ..
+    if left.module == none || right.module == none: ret false ..
+    ret strgs.compare(left.module.path, right.module.path)
 ..
 
 isImplicitStringDestructor(ownerExpression nt.Expr*, memberExpression nt.Expr*) bool:
@@ -3058,8 +3435,7 @@ consumeDestructorReceiver(a Analyzer*, flow Flow*, receiver nt.Expr*) !void:
     match receiver as value:
     case nt.Expr.MemberAccess:
         path := try aggregatePath(receiver)
-        defer path.free()
-        if not strgs.compare(path, "!") && (try hasAggregatePath(flow, root, path)):
+        if (path == none || path.kind != SafetyPathKind.OPAQUE) && (try hasAggregatePath(flow, root, path)):
             try setAggregateSubtree(flow, root, path, OwnerState.CONSUMED)
             ret
         ..
@@ -3067,14 +3443,14 @@ consumeDestructorReceiver(a Analyzer*, flow Flow*, receiver nt.Expr*) !void:
         flow = flow
     ..
     try setOwnerState(flow, root, OwnerState.CONSUMED)
-    try setAggregateSubtree(flow, root, "", OwnerState.CONSUMED)
+    try setAggregateSubtree(flow, root, none, OwnerState.CONSUMED)
 ..
 
 recordAggregateOwner(a Analyzer*, flow Flow*, declaration dclr.Decl*, valueType nt.Type*, state OwnerState) !void:
     if not gl.SAFETY_FEATURES_ENABLED || declaration == none:
         ret
     ..
-    try collectAggregateFields(a, flow, declaration, valueType, "", state, 0)
+    try collectAggregateFields(a, flow, declaration, valueType, none, state, 0)
 ..
 
 constructorArguments(expression nt.Expr*, declaration dclr.Decl**, arguments nt.NodeArray[nt.Expr*]*) !bool:
@@ -3170,7 +3546,6 @@ constructorValueMayOwn(a Analyzer*, flow Flow*, expression nt.Expr*) !bool:
             ..
             root := placeRoot(expression)
             path := try aggregatePath(expression)
-            defer path.free()
             if root != none && (try hasAggregatePath(flow, root, path)):
                 state := try aggregatePathState(flow, root, path)
                 ret state == OwnerState.LIVE || state == OwnerState.MAYBE_CONSUMED
@@ -3227,7 +3602,7 @@ recordAggregateConstructorOwner(a Analyzer*, flow Flow*, root dclr.Decl*, valueT
     if aggregate == none:
         ret false
     ..
-    try collectAggregateFields(a, flow, root, valueType, "", OwnerState.BORROWED, 0)
+    try collectAggregateFields(a, flow, root, valueType, none, OwnerState.BORROWED, 0)
     match aggregate.kind as kind:
     case dclr.DeclKind.Struct:
         for argumentIndex := 0 to arguments.count():
@@ -3252,8 +3627,7 @@ recordAggregateConstructorOwner(a Analyzer*, flow Flow*, root dclr.Decl*, valueT
                 if not trackedType(a, field.type, 0):
                     continue
                 ..
-                path := try strgs.copy(field.name)
-                defer path.free()
+                path := try newSafetyPath(none, SafetyPathKind.FIELD, fieldDeclaration)
                 state := OwnerState.BORROWED
                 if try constructorValueMayOwn(a, flow, constructorArgumentValue(argument)):
                     state = OwnerState.LIVE
@@ -3314,8 +3688,7 @@ recordPointerConstructorOrigins(a Analyzer*, flow Flow*, root dclr.Decl*, valueT
             match fieldDeclaration.kind as field:
             case dclr.DeclKind.Field:
                 if pointerOrSlice(field.type):
-                    path := try strgs.copy(field.name)
-                    defer path.free()
+                    path := try newSafetyPath(none, SafetyPathKind.FIELD, fieldDeclaration)
                     try recordPointerValue(a, flow, root, path, constructorArgumentValue(argument), field.type)
                 ..
             else:
@@ -3332,8 +3705,7 @@ checkAggregateFieldUse(a Analyzer*, flow Flow*, expression nt.Expr*, root dclr.D
         ret
     ..
     path := try aggregatePath(expression)
-    defer path.free()
-    if strgs.compare(path, "!"):
+    if path != none && path.kind == SafetyPathKind.OPAQUE:
         ret
     ..
     if not (try hasAggregatePath(flow, root, path)):
@@ -3625,6 +3997,7 @@ invalidatePointerFactsForCall(a Analyzer*, flow Flow*, function dclr.Decl*, argu
 invalidatePointerFactsForCallArgument(a Analyzer*, flow Flow*, argument nt.Expr*) !void:
     root := placeRoot(argument)
     origins := try pointerOrigins(a, flow, argument, 0)
+    defer freePointerOrigins(addrof origins)
     unknownTarget := origins.count() == 0
     for i := 0 to origins.count():
         origin := try origins.get(i)
@@ -3653,19 +4026,19 @@ runCleanupExpression(a Analyzer*, flow Flow*, expression nt.Expr*) !void:
 ..
 
 readCallArgument(a Analyzer*, flow Flow*, argument nt.Expr*, expectedOwned bool, constructor bool) !void:
+    value := argument
     if constructor:
         match argument as namedArgument:
         case nt.Expr.Assign:
-            # Named constructor arguments target aggregate fields. Analyze the
-            # value transfer without treating the field declaration as a local
-            # place owned by this function.
-            try readExpression(a, flow, namedArgument.expr, expectedOwned)
+            # A named constructor argument targets a field, not a local.
+            value = namedArgument.expr
         else:
-            try readExpression(a, flow, argument, expectedOwned)
         ..
-    else:
-        try readExpression(a, flow, argument, expectedOwned)
     ..
+    if expectedOwned:
+        try checkPrototypeCopy(a, expressionType(value), value)
+    ..
+    try readExpression(a, flow, value, expectedOwned)
 ..
 
 constructorArgumentOwned(a Analyzer*, declaration dclr.Decl*, argument nt.Expr*, argumentIndex u64) !bool:
@@ -3727,6 +4100,41 @@ checkUse(a Analyzer*, flow Flow*, declaration dclr.Decl*, position org.FilePos) 
     ..
 ..
 
+boxedPrototypeSource(call nt.Expr*) nt.Expr*:
+    match call as value:
+    case nt.Expr.IndirectCall:
+        if value.callKind == nt.CallKind.ProtoView:
+            ret callReceiver(value.owner)
+        ..
+    case nt.Expr.TemplatedIndirectCall:
+        if value.callKind == nt.CallKind.ProtoView:
+            ret callReceiver(value.owner)
+        ..
+    else:
+    ..
+    ret none
+..
+
+checkPrototypeCleanup(a Analyzer*, kind nt.CallKind, owner nt.Expr*) !void:
+    if kind != nt.CallKind.ProtoView:
+        ret
+    ..
+    receiver := callReceiver(owner)
+    concrete := typeDeclaration(expressionType(receiver), 0)
+    if concrete != none && declTracked(a, concrete) && concrete.defaultDestructorDecl == none:
+        try diagnose(a, "PROTO_DEFAULT_DESTRUCTOR", "boxing an implementation with a destructor requires a default destructor", expressionPosition(receiver), false)
+    ..
+..
+
+checkPrototypeCopy(a Analyzer*, destination nt.Type*, source nt.Expr*) !void:
+    if not nt.hasBoxedPrototypeField(destination, 0):
+        ret
+    ..
+    if nt.hasBoxedPrototypeField(expressionType(source), 0) && placeRoot(source) != none && not explicitMove(source):
+        try diagnose(a, "OWNERSHIP_PROTO_COPY", "transfer a boxed proto with move", expressionPosition(source), false)
+    ..
+..
+
 readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
     if expression == none:
         ret
@@ -3755,26 +4163,26 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
                             # uncertain. Preserve the maybe-moved finding, but
                             # do not later report the same path as a leak.
                             try setOwnerState(flow, value.decl, OwnerState.CONSUMED)
-                            try setAggregateSubtree(flow, value.decl, "", OwnerState.CONSUMED)
+                            try setAggregateSubtree(flow, value.decl, none, OwnerState.CONSUMED)
                         ..
                     else:
                         try setOwnerState(flow, value.decl, OwnerState.CONSUMED)
-                        try setAggregateSubtree(flow, value.decl, "", OwnerState.CONSUMED)
+                        try setAggregateSubtree(flow, value.decl, none, OwnerState.CONSUMED)
                     ..
-                elif try hasAggregatePath(flow, value.decl, ""):
+                elif try hasAggregatePath(flow, value.decl, none):
                     aggregateState := try aggregateRootState(flow, value.decl)
                     if aggregateState == OwnerState.BORROWED:
                         if not (a.borrowTransferAnalyzed && a.borrowTransferRoot == value.decl):
                             try diagnoseRelated(a, "OWNERSHIP_MOVE_BORROWED", "aggregate transfer carries borrowed fields whose backing lifetime is not established", value.decl.sourcePos, a.file, value.sourcePos, true)
                         ..
-                        try setAggregateSubtree(flow, value.decl, "", OwnerState.CONSUMED)
+                        try setAggregateSubtree(flow, value.decl, none, OwnerState.CONSUMED)
                     elif aggregateState == OwnerState.MAYBE_CONSUMED:
                         try diagnoseRelated(a, "OWNERSHIP_MAYBE_MOVED", "aggregate owner may have been moved on another control-flow path", value.decl.sourcePos, a.file, value.sourcePos, true)
-                        try setAggregateSubtree(flow, value.decl, "", OwnerState.CONSUMED)
+                        try setAggregateSubtree(flow, value.decl, none, OwnerState.CONSUMED)
                     elif aggregateState == OwnerState.CONSUMED:
                         try diagnose(a, "OWNERSHIP_USE_AFTER_MOVE", "use of an aggregate after its owned fields were transferred", value.sourcePos, false)
                     else:
-                        try setAggregateSubtree(flow, value.decl, "", OwnerState.CONSUMED)
+                        try setAggregateSubtree(flow, value.decl, none, OwnerState.CONSUMED)
                     ..
                 ..
             else:
@@ -3878,6 +4286,7 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
             try readCallArgument(a, flow, argument, expectedOwned, true)
         ..
     case nt.Expr.IndirectCall:
+        try checkPrototypeCleanup(a, value.callKind, value.owner)
         isStringFree := false
         match value.owner as callOwner:
         case nt.Expr.MemberAccess:
@@ -3917,6 +4326,9 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
                 ..
             ..
             try checkBorrowTransferAtCall(a, flow, value.target, i, argument, expectedOwned)
+            if expectedOwned:
+                try checkPrototypeCopy(a, expressionType(argument), argument)
+            ..
             try readExpression(a, flow, argument, expectedOwned)
             a.borrowTransferRoot = none
             a.borrowTransferAnalyzed = false
@@ -3925,6 +4337,7 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
         try applyPointerStoreCall(a, flow, expression)
         try clearPathConditions(flow)
     case nt.Expr.TemplatedIndirectCall:
+        try checkPrototypeCleanup(a, value.callKind, value.owner)
         templatedStringFree := false
         match value.owner as callOwner:
         case nt.Expr.MemberAccess:
@@ -3964,6 +4377,9 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
                 ..
             ..
             try checkBorrowTransferAtCall(a, flow, value.target, i, argument, expectedOwned)
+            if expectedOwned:
+                try checkPrototypeCopy(a, expressionType(argument), argument)
+            ..
             try readExpression(a, flow, argument, expectedOwned)
             a.borrowTransferRoot = none
             a.borrowTransferAnalyzed = false
@@ -3976,21 +4392,34 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
         if isThrowingType(expressionType(value.call), 0):
             try checkThrowingFailure(a, flow, expressionPosition(value.call))
         ..
+        source := boxedPrototypeSource(value.call)
+        if source != none:
+            try readExpression(a, flow, source, true)
+            root := directPlace(source)
+            if root != none:
+                try addOwner(flow, root, OwnerState.CONSUMED, false, none)
+            ..
+        ..
     case nt.Expr.Assign:
+        try checkPrototypeCopy(a, expressionType(value.assignee), value.expr)
         try readExpression(a, flow, value.expr, false)
         try invalidateLoopBoundFacts(a, value.assignee)
         root := directPlace(value.assignee)
+        initializingRoot := false
+        rootFactIndex u64
+        if root != none && findFact(flow, root, addrof rootFactIndex):
+            initializingRoot = (try flow.facts.get(rootFactIndex)).state == OwnerState.CONSUMED
+        ..
         if root != none: try invalidatePathCondition(flow, root) ..
         if gl.SAFETY_FEATURES_ENABLED:
             try checkPointerStoreEscape(a, flow, value.assignee, value.expr, value.sourcePos)
             try recordAliasedPointerStore(a, flow, value.assignee, value.expr)
         ..
         if root != none:
-            try recordPointerValue(a, flow, root, "", value.expr, root.declType)
+            try recordPointerValue(a, flow, root, none, value.expr, root.declType)
         elif gl.SAFETY_FEATURES_ENABLED && (pointerOrSlice(expressionType(value.assignee)) || integerAddressType(expressionType(value.assignee), 0)):
             fieldRoot := placeRoot(value.assignee)
             fieldPath := try pointerPlacePath(value.assignee)
-            defer fieldPath.free()
             if fieldRoot != none:
                 try recordPointerValue(a, flow, fieldRoot, fieldPath, value.expr, expressionType(value.assignee))
             ..
@@ -4021,11 +4450,16 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
         fieldRoot := placeRoot(value.assignee)
         if gl.SAFETY_FEATURES_ENABLED && fieldRoot != none && not isFieldDeclaration(fieldRoot) && not isGlobalStorage(fieldRoot) && expressionType(value.assignee) != none && trackedType(a, expressionType(value.assignee), 0):
             fieldPath := try aggregatePath(value.assignee)
-            defer fieldPath.free()
-            if not strgs.compare(fieldPath, "!"):
+            if fieldPath == none || fieldPath.kind != SafetyPathKind.OPAQUE:
                 if try hasAggregatePath(flow, fieldRoot, fieldPath):
                     oldState := try aggregatePathState(flow, fieldRoot, fieldPath)
-                    if oldState == OwnerState.LIVE:
+                    automaticReplacement := false
+                    match value.assignee as target:
+                    case nt.Expr.MemberAccess:
+                        automaticReplacement = nt.hasBoxedPrototypeField(expressionType(value.assignee), 0)
+                    else:
+                    ..
+                    if oldState == OwnerState.LIVE && not initializingRoot && not automaticReplacement:
                         try diagnose(a, "OWNERSHIP_OVERWRITE", "assignment replaces an owned aggregate field before it is consumed", value.sourcePos, true)
                     ..
                 ..
@@ -4041,7 +4475,7 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
     case nt.Expr.VarDef:
         if gl.SAFETY_FEATURES_ENABLED && pointerValueType(value.type) && value.decl != none:
             # Bare pointer locals use Magma's zero value until assigned.
-            try setPointerFact(flow, value.decl, "", none, false, false)
+            try setPointerFact(flow, value.decl, none, none, false, false)
         ..
         if value.decl != none && trackedType(a, value.type, 0) && (isOwned(value.type) || hasDefaultDestructor(value.type, 0)):
             # A declaration without an initializer creates storage, not an
@@ -4049,9 +4483,10 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
             try addOwner(flow, value.decl, OwnerState.CONSUMED, false, none)
         ..
     case nt.Expr.VarDefAssign:
+        try checkPrototypeCopy(a, value.type, value.assignment)
         aggregateInitialized := try recordAggregateConstructorOwner(a, flow, value.decl, value.type, value.assignment)
         try readExpression(a, flow, value.assignment, false)
-        try recordPointerValue(a, flow, value.decl, "", value.assignment, value.type)
+        try recordPointerValue(a, flow, value.decl, none, value.assignment, value.type)
         try recordPointerConstructorOrigins(a, flow, value.decl, value.type, value.assignment)
         if value.decl != none && trackedType(a, value.type, 0) && (ownedResult(value.type, 0) || ownedResult(expressionType(value.assignment), 0) || freshOwnerExpression(value.assignment) || explicitMove(value.assignment) || hasDefaultDestructor(value.type, 0)):
             try addOwner(flow, value.decl, OwnerState.LIVE, false, none)
@@ -4068,6 +4503,13 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
         try recordBorrowedCallResult(a, flow, value.decl, value.assignment)
     case nt.Expr.VarDefAssignDestructure:
         try readExpression(a, flow, value.call, false)
+        source := boxedPrototypeSource(value.call)
+        if source != none:
+            root := directPlace(source)
+            if root != none:
+                try addOwner(flow, root, OwnerState.MAYBE_CONSUMED, true, value.errorDecl)
+            ..
+        ..
         # Destructuring a throwing result captures the error value. Control
         # continues so the caller can inspect it; only `try` and `throw`
         # create unconditional error-exit edges.
@@ -4077,9 +4519,10 @@ readExpression(a Analyzer*, flow Flow*, expression nt.Expr*, moving bool) !void:
     case nt.Expr.Array:
         try readExpression(a, flow, value.length, false)
     case nt.Expr.Return:
+        try checkPrototypeCopy(a, expressionType(value.expr), value.expr)
         try checkPointerEscape(a, flow, value.expr, value.sourcePos)
         returnedRoot := placeRoot(value.expr)
-        if gl.SAFETY_FEATURES_ENABLED && returnedRoot != none && (try hasAggregatePath(flow, returnedRoot, "")) && (try aggregateRootState(flow, returnedRoot)) == OwnerState.BORROWED && (try returnBorrowSummaryCovers(a, flow, returnedRoot)):
+        if gl.SAFETY_FEATURES_ENABLED && returnedRoot != none && (try hasAggregatePath(flow, returnedRoot, none)) && (try aggregateRootState(flow, returnedRoot)) == OwnerState.BORROWED && (try returnBorrowSummaryCovers(a, flow, returnedRoot)):
             # The returned borrows are all traced to formal parameters or
             # static storage. Their validity is decided at their call sites.
             a.borrowTransferRoot = returnedRoot
@@ -4333,6 +4776,8 @@ mergeFlow(target Flow*, other Flow*) !void:
     if gl.SAFETY_FEATURES_ENABLED:
         for i := 0 to target.provenance.count():
             left := try target.provenance.get(i)
+            left.origins = try clonePointerOrigins(left.origins)
+            onerror freePointerOrigins(addrof left.origins)
             rightIndex u64
             if findPointerFact(other, left.destination, left.path, addrof rightIndex):
                 right := try other.provenance.get(rightIndex)
@@ -4346,26 +4791,35 @@ mergeFlow(target Flow*, other Flow*) !void:
                     left.source = none
                     left.stackSlice = left.stackSlice || right.stackSlice
                     left.uncertain = true
+                    previous := try target.provenance.get(i)
                     try target.provenance.set(i, left)
+                    freePointerOrigins(addrof previous.origins)
                 else:
+                    previous := try target.provenance.get(i)
                     try target.provenance.set(i, left)
+                    freePointerOrigins(addrof previous.origins)
                 ..
             else:
-                try addPointerOrigin(addrof left.origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                try addPointerOrigin(addrof left.origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                 left.source = none
                 left.uncertain = true
+                previous := try target.provenance.get(i)
                 try target.provenance.set(i, left)
+                freePointerOrigins(addrof previous.origins)
             ..
+            left.origins = nt.emptyNodeArray[PointerOrigin]()
         ..
         for i := 0 to other.provenance.count():
             fact := try other.provenance.get(i)
             factIndex u64
             if not findPointerFact(target, fact.destination, fact.path, addrof factIndex):
-                try addPointerOrigin(addrof fact.origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path="", stackSlice=false, uncertain=true, nullOrigin=false))
+                fact.origins = try clonePointerOrigins(fact.origins)
+                onerror freePointerOrigins(addrof fact.origins)
+                try addPointerOrigin(addrof fact.origins, PointerOrigin(kind=PointerOriginKind.UNKNOWN, source=none, path=none, stackSlice=false, uncertain=true, nullOrigin=false))
                 fact.source = none
                 fact.uncertain = true
-                fact.path = try strgs.copy(fact.path)
                 try target.provenance.pushRight(ctx.alloc, fact)
+                fact.origins = nt.emptyNodeArray[PointerOrigin]()
             ..
         ..
     else:
@@ -4373,8 +4827,10 @@ mergeFlow(target Flow*, other Flow*) !void:
             fact := try other.provenance.get(i)
             factIndex u64
             if not findPointerFact(target, fact.destination, fact.path, addrof factIndex):
-                fact.path = try strgs.copy(fact.path)
+                fact.origins = try clonePointerOrigins(fact.origins)
+                onerror freePointerOrigins(addrof fact.origins)
                 try target.provenance.pushRight(ctx.alloc, fact)
+                fact.origins = nt.emptyNodeArray[PointerOrigin]()
             ..
         ..
     ..
@@ -4401,7 +4857,6 @@ mergeAggregateFacts(target Flow*, other Flow*) !void:
         leftIndex u64
         if not (try findAggregateFact(target, right.root, right.path, addrof leftIndex)):
             if right.state != OwnerState.BORROWED: right.state = OwnerState.MAYBE_CONSUMED ..
-            right.path = try strgs.copy(right.path)
             try target.aggregateFacts.pushRight(ctx.alloc, right)
         ..
     ..
@@ -4441,23 +4896,11 @@ mergeBranches(target Flow*, left Flow*, right Flow*) !void:
             target.terminated = true
             ret
         ..
-        target.facts = move right.facts
-        target.booleanFacts = move right.booleanFacts
-        target.aggregateFacts = move right.aggregateFacts
-        target.borrowOrigins = move right.borrowOrigins
-        target.deferred = move right.deferred
-        target.onErrors = move right.onErrors
-        target.provenance = move right.provenance
+        replaceFlow(target, right)
         target.terminated = false
         ret
     ..
-    target.facts = move left.facts
-    target.booleanFacts = move left.booleanFacts
-    target.aggregateFacts = move left.aggregateFacts
-    target.borrowOrigins = move left.borrowOrigins
-    target.deferred = move left.deferred
-    target.onErrors = move left.onErrors
-    target.provenance = move left.provenance
+    replaceFlow(target, left)
     target.terminated = false
     if not right.terminated:
         try mergeFlow(target, right)
@@ -4469,19 +4912,56 @@ mergeAlternative(target Flow*, other Flow*) !void:
         if other.terminated:
             ret
         ..
-        target.facts = move other.facts
-        target.booleanFacts = move other.booleanFacts
-        target.aggregateFacts = move other.aggregateFacts
-        target.borrowOrigins = move other.borrowOrigins
-        target.deferred = move other.deferred
-        target.onErrors = move other.onErrors
-        target.provenance = move other.provenance
+        replaceFlow(target, other)
         target.terminated = false
         ret
     ..
     if not other.terminated:
         try mergeFlow(target, other)
     ..
+..
+
+hasBreakInCurrentLoop(statement nt.Stmt*) !bool:
+    if statement == none:
+        ret false
+    ..
+    match statement as value:
+    case nt.Stmt.Break:
+        ret true
+    case nt.Stmt.Body:
+        for i := 0 to value.statements.count():
+            if try hasBreakInCurrentLoop(value.statements.get(i)):
+                ret true
+            ..
+        ..
+    case nt.Stmt.If:
+        bodyHasBreak := try hasBreakInCurrentLoop(value.body)
+        nextHasBreak := try hasBreakInCurrentLoop(value.next)
+        ret bodyHasBreak || nextHasBreak
+    case nt.Stmt.Elif:
+        bodyHasBreak := try hasBreakInCurrentLoop(value.body)
+        nextHasBreak := try hasBreakInCurrentLoop(value.next)
+        ret bodyHasBreak || nextHasBreak
+    case nt.Stmt.Else:
+        ret try hasBreakInCurrentLoop(value.body)
+    case nt.Stmt.Match:
+        for i := 0 to value.cases.count():
+            if try hasBreakInCurrentLoop((try value.cases.get(i)).body): ret true ..
+        ..
+        ret try hasBreakInCurrentLoop(value.elseBody)
+    case nt.Stmt.Bounded:
+        ret try hasBreakInCurrentLoop(value.body)
+    case nt.Stmt.Unsafe:
+        ret try hasBreakInCurrentLoop(value.body)
+    case nt.Stmt.Loop:
+        # A break nested in another loop exits that loop, not this one.
+        ret false
+    case nt.Stmt.ForLoop:
+        ret false
+    else:
+        ret false
+    ..
+    ret false
 ..
 
 checkStatement(a Analyzer*, flow Flow*, statement nt.Stmt*) !void:
@@ -4540,7 +5020,9 @@ checkStatement(a Analyzer*, flow Flow*, statement nt.Stmt*) !void:
     case nt.Stmt.If:
         try readExpression(a, flow, value.condition, false)
         thenFlow := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof thenFlow)
         elseFlow := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof elseFlow)
         conditionValue := try knownPathCondition(flow, value.condition)
         if conditionValue == 0: thenFlow.terminated = true ..
         if conditionValue == 1: elseFlow.terminated = true ..
@@ -4562,7 +5044,9 @@ checkStatement(a Analyzer*, flow Flow*, statement nt.Stmt*) !void:
     case nt.Stmt.Elif:
         try readExpression(a, flow, value.condition, false)
         thenFlow := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof thenFlow)
         elseFlow := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof elseFlow)
         conditionValue := try knownPathCondition(flow, value.condition)
         if conditionValue == 0: thenFlow.terminated = true ..
         if conditionValue == 1: elseFlow.terminated = true ..
@@ -4575,17 +5059,23 @@ checkStatement(a Analyzer*, flow Flow*, statement nt.Stmt*) !void:
         try checkStatement(a, flow, value.body)
     case nt.Stmt.Loop:
         try readExpression(a, flow, value.condition, false)
-        before := try cloneFlowFromPointer(flow)
         body := try cloneFlowFromPointer(flow)
-        if (try knownPathCondition(flow, value.condition)) == 0: body.terminated = true ..
+        defer freeFlow(addrof body)
+        conditionState := try knownPathCondition(flow, value.condition)
+        if conditionState == 0: body.terminated = true ..
         if not body.terminated: try constrainPath(addrof body, value.condition, true) ..
         try checkStatement(a, addrof body, value.body)
-        try mergeFlow(flow, addrof body)
-        try mergeFlow(flow, addrof before)
+        if conditionState == 1 && not (try hasBreakInCurrentLoop(value.body)):
+            # A known-true loop without a break has no normal scope exit.
+            # Merging the pre-loop state here invents a zero-iteration path.
+            flow.terminated = true
+        else:
+            try mergeFlow(flow, addrof body)
+        ..
     case nt.Stmt.ForLoop:
         try readExpression(a, flow, value.bound, false)
-        before := try cloneFlowFromPointer(flow)
         body := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof body)
         previousBoundContext := a.boundedContext
         loopDeclaration dclr.Decl* = none
         loopInitialZero := false
@@ -4601,44 +5091,41 @@ checkStatement(a Analyzer*, flow Flow*, statement nt.Stmt*) !void:
         defer a.boundedContext = previousBoundContext
         try checkStatement(a, addrof body, value.body)
         try mergeFlow(flow, addrof body)
-        try mergeFlow(flow, addrof before)
     case nt.Stmt.Match:
         try readExpression(a, flow, value.expression, false)
         if value.bindingDecl != none && pointerValueType(value.bindingDecl.declType):
-            try recordPointerValue(a, flow, value.bindingDecl, "", value.expression, value.bindingDecl.declType)
+            try recordPointerValue(a, flow, value.bindingDecl, none, value.expression, value.bindingDecl.declType)
         ..
         merged := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof merged)
         hasMergedBranch := value.elseBody == none
         allBranchesTerminated := value.elseBody != none
         for i := 0 to value.cases.count():
             branch := try cloneFlowFromPointer(flow)
+            defer freeFlow(addrof branch)
             item := try value.cases.get(i)
             try checkStatement(a, addrof branch, item.body)
             if not branch.terminated: allBranchesTerminated = false ..
             if hasMergedBranch:
                 try mergeAlternative(addrof merged, addrof branch)
             else:
-                merged = move branch
+                replaceFlow(addrof merged, addrof branch)
                 hasMergedBranch = true
             ..
         ..
         if value.elseBody != none:
             branch := try cloneFlowFromPointer(flow)
+            defer freeFlow(addrof branch)
             try checkStatement(a, addrof branch, value.elseBody)
             if not branch.terminated: allBranchesTerminated = false ..
             if hasMergedBranch:
                 try mergeAlternative(addrof merged, addrof branch)
             else:
-                merged = move branch
+                replaceFlow(addrof merged, addrof branch)
                 hasMergedBranch = true
             ..
         ..
-        flow.facts = move merged.facts
-        flow.aggregateFacts = move merged.aggregateFacts
-        flow.borrowOrigins = move merged.borrowOrigins
-        flow.deferred = move merged.deferred
-        flow.onErrors = move merged.onErrors
-        flow.provenance = move merged.provenance
+        replaceFlow(flow, addrof merged)
         flow.terminated = allBranchesTerminated
     else:
         ret
@@ -4669,7 +5156,8 @@ hasDefaultDestructor(value nt.Type*, depth u64) bool:
         else:
             ret false
         ..
-    case nt.Type.Owned: ret hasDefaultDestructor(kind.ofType, depth + 1)
+    case nt.Type.Owned:
+        ret nt.isPrototypeValue(kind.ofType, 0) || hasDefaultDestructor(kind.ofType, depth + 1)
     case nt.Type.Templated: ret hasDefaultDestructor(kind.owner, depth + 1)
     case nt.Type.Throwing: ret hasDefaultDestructor(kind.ofType, depth + 1)
     else: ret false
@@ -4732,7 +5220,7 @@ recordPointerOriginReturn(a Analyzer*, summary PointerSummary*, header nt.Header
                 # Keep the carrier path in the summary. A caller fact can
                 # replace this unresolved pointer payload with its actual
                 # origin alternatives at the call site.
-                if strgs.compare(origin.path, ""):
+                if origin.path == none:
                     try addReturnedParameter(summary, origin.source)
                 else:
                     try addReturnedParameterPath(summary, origin.source, origin.path)
@@ -4758,7 +5246,7 @@ recordPointerOriginReturn(a Analyzer*, summary PointerSummary*, header nt.Header
         elif origin.kind == PointerOriginKind.ALLOCATION:
             summary.returnsAllocation = true
         elif origin.kind == PointerOriginKind.PARAMETER || origin.kind == PointerOriginKind.ADDRESS_PARAMETER:
-            if strgs.compare(origin.path, ""):
+            if origin.path == none:
                 try addReturnedParameter(summary, origin.source)
             else:
                 try addReturnedParameterPath(summary, origin.source, origin.path)
@@ -4798,9 +5286,34 @@ newPointerSummaryFlow() Flow:
     ret Flow(facts=emptyFacts(), booleanFacts=nt.emptyNodeArray[BooleanPathFact](), aggregateFacts=nt.emptyNodeArray[AggregateFieldFact](), borrowOrigins=nt.emptyNodeArray[BorrowOriginFact](), deferred=nt.emptyNodeArray[DeferAction](), onErrors=nt.emptyNodeArray[ErrorAction](), provenance=nt.emptyNodeArray[PointerFact](), terminated=false)
 ..
 
-copyPointerSummaryFlow(target Flow*, source Flow) void:
-    target.provenance = move source.provenance
-    target.terminated = source.terminated
+freePointerSummary(summary PointerSummary*) void:
+    if summary.returnedParameters.data != none: ctx.alloc.free(summary.returnedParameters.data) ..
+    if summary.returnedParameterPaths.data != none: ctx.alloc.free(summary.returnedParameterPaths.data) ..
+    for i := 0 to summary.storedPointers.count():
+        fact PointerStoreFact
+        unsafe: fact = summary.storedPointers.data[i] ..
+        freePointerOrigins(addrof fact.origins)
+    ..
+    if summary.storedPointers.data != none: ctx.alloc.free(summary.storedPointers.data) ..
+    summary.returnedParameters = nt.emptyNodeArray[dclr.Decl*]()
+    summary.returnedParameterPaths = nt.emptyNodeArray[ReturnedParameterPath]()
+    summary.storedPointers = nt.emptyNodeArray[PointerStoreFact]()
+..
+
+addPointerStoreSummary(summary PointerSummary*, parameter dclr.Decl*, path SafetyPathNode*, origins nt.NodeArray[PointerOrigin]) !void:
+    storedOrigins := try clonePointerOrigins(origins)
+    defer freePointerOrigins(addrof storedOrigins)
+    try summary.storedPointers.pushRight(ctx.alloc, PointerStoreFact(parameter=parameter, path=path, origins=storedOrigins))
+    storedOrigins = nt.emptyNodeArray[PointerOrigin]()
+..
+
+copyPointerSummaryFlow(target Flow*, source Flow*) void:
+    freePointerFacts(addrof target.provenance)
+    unsafe:
+        target.provenance = move source.provenance
+        source.provenance = nt.emptyNodeArray[PointerFact]()
+        target.terminated = source.terminated
+    ..
 ..
 
 scanPointerReturnFlow(a Analyzer*, summary PointerSummary*, header nt.Header*, statement nt.Stmt*, flow Flow*) !void:
@@ -4820,9 +5333,11 @@ scanPointerReturnFlow(a Analyzer*, summary PointerSummary*, header nt.Header*, s
         case nt.Expr.Return:
             if pointerValueType(expressionType(expression.expr)):
                 origins := try pointerOrigins(a, flow, expression.expr, 0)
+                defer freePointerOrigins(addrof origins)
                 try recordPointerOriginReturn(a, summary, header, origins)
             elif integerAddressType(expressionType(expression.expr), 0):
                 origins := try addressOrigins(a, flow, expression.expr, 0)
+                defer freePointerOrigins(addrof origins)
                 if origins.count() > 0:
                     try recordPointerOriginReturn(a, summary, header, origins)
                 ..
@@ -4833,22 +5348,21 @@ scanPointerReturnFlow(a Analyzer*, summary PointerSummary*, header nt.Header*, s
                 try recordAliasedPointerStore(a, flow, value.expr, expression.expr)
                 root := directPlace(expression.assignee)
                 if root != none:
-                    try recordPointerValue(a, flow, root, "", expression.expr, root.declType)
+                    try recordPointerValue(a, flow, root, none, expression.expr, root.declType)
                 else:
                     root = placeRoot(expression.assignee)
                     path := try pointerPlacePath(expression.assignee)
-                    defer path.free()
                     if root != none:
                         try recordPointerValue(a, flow, root, path, expression.expr, expressionType(expression.assignee))
                     ..
                 ..
             ..
         case nt.Expr.VarDefAssign:
-            try recordPointerValue(a, flow, expression.decl, "", expression.assignment, expression.type)
+            try recordPointerValue(a, flow, expression.decl, none, expression.assignment, expression.type)
             try recordPointerConstructorOrigins(a, flow, expression.decl, expression.type, expression.assignment)
         case nt.Expr.VarDef:
             if pointerValueType(expression.type) && expression.decl != none:
-                try setPointerFact(flow, expression.decl, "", none, false, false)
+                try setPointerFact(flow, expression.decl, none, none, false, false)
             ..
         case nt.Expr.DirectCall:
             try applyPointerStoreCall(a, flow, value.expr)
@@ -4865,53 +5379,62 @@ scanPointerReturnFlow(a Analyzer*, summary PointerSummary*, header nt.Header*, s
         ..
     case nt.Stmt.If:
         left := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof left)
         right := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof right)
         try scanPointerReturnFlow(a, summary, header, value.body, addrof left)
         if value.next != none:
             try scanPointerReturnFlow(a, summary, header, value.next, addrof right)
         ..
         try mergeAlternative(addrof left, addrof right)
-        copyPointerSummaryFlow(flow, left)
+        copyPointerSummaryFlow(flow, addrof left)
     case nt.Stmt.Elif:
         left := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof left)
         right := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof right)
         try scanPointerReturnFlow(a, summary, header, value.body, addrof left)
         if value.next != none:
             try scanPointerReturnFlow(a, summary, header, value.next, addrof right)
         ..
         try mergeAlternative(addrof left, addrof right)
-        copyPointerSummaryFlow(flow, left)
+        copyPointerSummaryFlow(flow, addrof left)
     case nt.Stmt.Else:
         try scanPointerReturnFlow(a, summary, header, value.body, flow)
     case nt.Stmt.Loop:
         bodyFlow := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof bodyFlow)
         try scanPointerReturnFlow(a, summary, header, value.body, addrof bodyFlow)
         try mergeAlternative(addrof bodyFlow, flow)
-        copyPointerSummaryFlow(flow, bodyFlow)
+        copyPointerSummaryFlow(flow, addrof bodyFlow)
     case nt.Stmt.ForLoop:
         bodyFlow := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof bodyFlow)
         try scanPointerReturnFlow(a, summary, header, value.body, addrof bodyFlow)
         try mergeAlternative(addrof bodyFlow, flow)
-        copyPointerSummaryFlow(flow, bodyFlow)
+        copyPointerSummaryFlow(flow, addrof bodyFlow)
     case nt.Stmt.Match:
         if value.bindingDecl != none && pointerValueType(value.bindingDecl.declType):
-            try recordPointerValue(a, flow, value.bindingDecl, "", value.expression, value.bindingDecl.declType)
+            try recordPointerValue(a, flow, value.bindingDecl, none, value.expression, value.bindingDecl.declType)
         ..
         merged := try cloneFlowFromPointer(flow)
+        defer freeFlow(addrof merged)
         merged.terminated = true
         for i := 0 to value.cases.count():
             branch := try cloneFlowFromPointer(flow)
+            defer freeFlow(addrof branch)
             try scanPointerReturnFlow(a, summary, header, (try value.cases.get(i)).body, addrof branch)
             try mergeAlternative(addrof merged, addrof branch)
         ..
         if value.elseBody != none:
             branch := try cloneFlowFromPointer(flow)
+            defer freeFlow(addrof branch)
             try scanPointerReturnFlow(a, summary, header, value.elseBody, addrof branch)
             try mergeAlternative(addrof merged, addrof branch)
         else:
             try mergeAlternative(addrof merged, flow)
         ..
-        copyPointerSummaryFlow(flow, merged)
+        copyPointerSummaryFlow(flow, addrof merged)
     case nt.Stmt.Bounded:
         try scanPointerReturnFlow(a, summary, header, value.body, flow)
     case nt.Stmt.Unsafe:
@@ -4940,24 +5463,29 @@ collectPointerSummary(a Analyzer*, function dclr.Decl*, header nt.Header*, body 
         ret
     ..
     summary := PointerSummary(function=function, analyzedHeader=header, typeArgs=typeArgs, returnedParameter=none, returnedParameters=nt.emptyNodeArray[dclr.Decl*](), returnedParameterPaths=nt.emptyNodeArray[ReturnedParameterPath](), storedPointers=nt.emptyNodeArray[PointerStoreFact](), stackSource=none, returnsStackStorage=false, returnsGlobalStorage=false, returnsAllocation=false, returnsExternalStorage=false, returnsNull=false, returnsForwardedUnknown=false, ambiguous=false, unknownOrigin=false)
+    defer freePointerSummary(addrof summary)
     flow := newPointerSummaryFlow()
+    defer freeFlow(addrof flow)
     priorHeader := a.currentHeader
+    priorSummary := a.currentPointerSummary
+    defer a.currentHeader = priorHeader
+    defer a.currentPointerSummary = priorSummary
     a.currentHeader = header
+    a.currentPointerSummary = function
     try scanPointerReturnFlow(a, addrof summary, header, body, addrof flow)
-    a.currentHeader = priorHeader
     if header != none:
         for factIndex := 0 to flow.provenance.count():
             fact := try flow.provenance.get(factIndex)
             # Method receivers are registered separately from explicit header
             # fields. Preserve receiver-relative stores in the summary too.
             if function.receiverDecl != none && function.receiverDecl == fact.destination:
-                try summary.storedPointers.pushRight(ctx.alloc, PointerStoreFact(parameter=function.receiverDecl, path=try strgs.copy(fact.path), origins=try clonePointerOrigins(fact.origins)))
+                try addPointerStoreSummary(addrof summary, function.receiverDecl, fact.path, fact.origins)
             ..
             for parameterIndex := 0 to header.fields.count():
                 match try header.fields.get(parameterIndex) as parameter:
                 case nt.Expr.VarDef:
                     if parameter.decl == fact.destination:
-                        try summary.storedPointers.pushRight(ctx.alloc, PointerStoreFact(parameter=parameter.decl, path=try strgs.copy(fact.path), origins=try clonePointerOrigins(fact.origins)))
+                        try addPointerStoreSummary(addrof summary, parameter.decl, fact.path, fact.origins)
                     ..
                 else:
                     continue
@@ -4974,7 +5502,7 @@ collectPointerSummary(a Analyzer*, function dclr.Decl*, header nt.Header*, body 
         summary.returnsAllocation = true
         summary.unknownOrigin = false
     ..
-    originClasses := 0
+    originClasses i64 = 0
     if summary.returnsStackStorage: originClasses = originClasses + 1 ..
     if gl.SAFETY_FEATURES_ENABLED && (summary.returnsGlobalStorage || summary.returnsAllocation): originClasses = originClasses + 1 ..
     if gl.SAFETY_FEATURES_ENABLED && (summary.returnedParameters.count() > 0 || summary.returnedParameterPaths.count() > 0): originClasses = originClasses + 1 ..
@@ -4986,7 +5514,7 @@ collectPointerSummary(a Analyzer*, function dclr.Decl*, header nt.Header*, body 
             previous := try a.pointerSummaries.get(i)
             if previous.function == function && previous.analyzedHeader == header && (try sameSpecialization(previous, function, typeArgs)):
                 sameParameters := previous.returnedParameters.count() == summary.returnedParameters.count()
-                if sameParameters:
+                if sameParameters && not (try sameDeclArrayInOrder(previous.returnedParameters, summary.returnedParameters)):
                     for parameterIndex := 0 to previous.returnedParameters.count():
                         found := false
                         parameter := try previous.returnedParameters.get(parameterIndex)
@@ -4997,25 +5525,25 @@ collectPointerSummary(a Analyzer*, function dclr.Decl*, header nt.Header*, body 
                     ..
                 ..
                 sameParameterPaths := previous.returnedParameterPaths.count() == summary.returnedParameterPaths.count()
-                if sameParameterPaths:
+                if sameParameterPaths && not (try sameReturnedParameterPathsInOrder(previous.returnedParameterPaths, summary.returnedParameterPaths)):
                     for pathIndex := 0 to previous.returnedParameterPaths.count():
                         found := false
                         priorPath := try previous.returnedParameterPaths.get(pathIndex)
                         for otherIndex := 0 to summary.returnedParameterPaths.count():
                             candidate := try summary.returnedParameterPaths.get(otherIndex)
-                            if candidate.parameter == priorPath.parameter && strgs.compare(candidate.path, priorPath.path): found = true ..
+                            if candidate.parameter == priorPath.parameter && sameSafetyPath(candidate.path, priorPath.path): found = true ..
                         ..
                         if not found: sameParameterPaths = false ..
                     ..
                 ..
                 sameStores := previous.storedPointers.count() == summary.storedPointers.count()
-                if sameStores:
+                if sameStores && not (try samePointerStoresInOrder(previous.storedPointers, summary.storedPointers)):
                     for storeIndex := 0 to previous.storedPointers.count():
                         priorStore := try previous.storedPointers.get(storeIndex)
                         found := false
                         for otherIndex := 0 to summary.storedPointers.count():
                             nextStore := try summary.storedPointers.get(otherIndex)
-                            if priorStore.parameter == nextStore.parameter && strgs.compare(priorStore.path, nextStore.path) && priorStore.origins.count() == nextStore.origins.count():
+                            if priorStore.parameter == nextStore.parameter && sameSafetyPath(priorStore.path, nextStore.path) && priorStore.origins.count() == nextStore.origins.count():
                                 equalOrigins := true
                                 for originIndex := 0 to priorStore.origins.count():
                                     priorOrigin := try priorStore.origins.get(originIndex)
@@ -5033,51 +5561,97 @@ collectPointerSummary(a Analyzer*, function dclr.Decl*, header nt.Header*, body 
                 ..
                 if previous.returnedParameter != summary.returnedParameter || not sameParameters || not sameParameterPaths || not sameStores || previous.stackSource != summary.stackSource || previous.returnsStackStorage != summary.returnsStackStorage || previous.returnsGlobalStorage != summary.returnsGlobalStorage || previous.returnsAllocation != summary.returnsAllocation || previous.returnsExternalStorage != summary.returnsExternalStorage || previous.returnsNull != summary.returnsNull || previous.returnsForwardedUnknown != summary.returnsForwardedUnknown || previous.ambiguous != summary.ambiguous || previous.unknownOrigin != summary.unknownOrigin:
                     try a.pointerSummaries.set(i, summary)
+                    freePointerSummary(addrof previous)
+                    summary.returnedParameters = nt.emptyNodeArray[dclr.Decl*]()
+                    summary.returnedParameterPaths = nt.emptyNodeArray[ReturnedParameterPath]()
+                    summary.storedPointers = nt.emptyNodeArray[PointerStoreFact]()
                     a.pointerSummaryChanged = true
                 ..
                 ret
             ..
         ..
         try a.pointerSummaries.pushRight(ctx.alloc, summary)
+        summary.returnedParameters = nt.emptyNodeArray[dclr.Decl*]()
+        summary.returnedParameterPaths = nt.emptyNodeArray[ReturnedParameterPath]()
+        summary.storedPointers = nt.emptyNodeArray[PointerStoreFact]()
         a.pointerSummaryChanged = true
     ..
 ..
 
-collectPointerSummaries(a Analyzer*, files fctx.FileArray, finalizing bool) !void:
-    a.pointerSummariesFinalizing = finalizing
-    a.pointerSummaryChanged = true
-    loop a.pointerSummaryChanged:
-        a.pointerSummaryChanged = false
-        for i := 0 to files.count():
-            file := try files.get(i)
-            a.file = file
-            for j := 0 to file.astRoot.statements.count():
-                statement := try file.astRoot.statements.get(j)
-                match statement as value:
+addPointerSummaryWork(works nt.NodeArray[PointerSummaryWork]*, file fctx.FileCtx*, function dclr.Decl*, header nt.Header*, body nt.Stmt*, specialized bool, typeArgs nt.NodeArray[nt.Type*]) !void:
+    if function == none || body == none:
+        ret
+    ..
+    try works.pushRight(ctx.alloc, PointerSummaryWork(file=file, function=function, header=header, body=body, specialized=specialized, typeArgs=typeArgs, dependencies=nt.emptyNodeArray[dclr.Decl*]()))
+..
+
+collectPointerSummaries(a Analyzer*, files fctx.FileArray) !void:
+    works := nt.emptyNodeArray[PointerSummaryWork]()
+    for fileIndex := 0 to files.count():
+        file := try files.get(fileIndex)
+        for statementIndex := 0 to file.astRoot.statements.count():
+            statement := try file.astRoot.statements.get(statementIndex)
+            match statement as value:
+            case nt.GlobalStmt.Function:
+                try addPointerSummaryWork(addrof works, file, value.header.decl, value.header, value.body, false, nt.emptyTypeArray())
+            case nt.GlobalStmt.Method:
+                match value.methodBody as method:
                 case nt.GlobalStmt.Function:
-                try collectPointerSummary(a, value.header.decl, value.header, value.body, false, nt.emptyTypeArray())
-                case nt.GlobalStmt.Method:
-                    match value.methodBody as method:
-                    case nt.GlobalStmt.Function:
-                        try collectPointerSummary(a, method.header.decl, method.header, method.body, false, nt.emptyTypeArray())
-                    else:
-                        continue
-                    ..
+                    try addPointerSummaryWork(addrof works, file, method.header.decl, method.header, method.body, false, nt.emptyTypeArray())
                 else:
                     continue
                 ..
+            else:
+                continue
             ..
-            for specializationIndex := 0 to file.specializations.count():
-                specialization := try file.specializations.get(specializationIndex)
-                if specialization.isFunction && specialization.concreteHeader != none && specialization.concreteBody != none:
-                    try collectPointerSummary(a, specialization.concreteHeader.decl, specialization.concreteHeader, specialization.concreteBody, true, specialization.typeArgs)
-                ..
+        ..
+        for specializationIndex := 0 to file.specializations.count():
+            specialization := try file.specializations.get(specializationIndex)
+            if specialization.isFunction && specialization.concreteHeader != none && specialization.concreteBody != none:
+                try addPointerSummaryWork(addrof works, file, specialization.concreteHeader.decl, specialization.concreteHeader, specialization.concreteBody, true, specialization.typeArgs)
             ..
         ..
     ..
+
+    queue := nt.emptyIndexArray()
+    queued := nt.emptyNodeArray[bool]()
+    for workIndex := 0 to works.count():
+        try queue.pushRight(ctx.alloc, workIndex)
+        try queued.pushRight(ctx.alloc, true)
+    ..
+    queueIndex u64 = 0
+    loop queueIndex < queue.count():
+        workIndex := try queue.get(queueIndex)
+        queueIndex = queueIndex + 1
+        try queued.set(workIndex, false)
+        work := try works.get(workIndex)
+        a.file = work.file
+        a.currentPointerSummaryDependencies = work.dependencies
+        a.pointerSummaryChanged = false
+        try collectPointerSummary(a, work.function, work.header, work.body, work.specialized, work.typeArgs)
+        work.dependencies = a.currentPointerSummaryDependencies
+        try works.set(workIndex, work)
+        if a.pointerSummaryChanged:
+            try enqueuePointerSummaryCallers(a, works, addrof queue, addrof queued, work.function)
+        ..
+    ..
+    for workIndex := 0 to works.count():
+        work := try works.get(workIndex)
+        if work.dependencies.data != none: ctx.alloc.free(work.dependencies.data) ..
+    ..
+    if works.data != none: ctx.alloc.free(works.data) ..
+    if queue.data != none: ctx.alloc.free(queue.data) ..
+    if queued.data != none: ctx.alloc.free(queued.data) ..
+    a.currentPointerSummaryDependencies = nt.emptyNodeArray[dclr.Decl*]()
 ..
 
 recordConsumedParameter(summary OwnershipSummary*, header nt.Header*, receiver nt.Expr*) !void:
+    # A destructor found below a conditional branch is not a must-consume
+    # effect. Callers may rely on this summary to transfer ownership, so only
+    # record unconditional consumption here.
+    if summary.conditionalDepth > 0:
+        ret
+    ..
     match receiver as value:
     case nt.Expr.Named:
         if header == none:
@@ -5306,7 +5880,7 @@ recordConstructorBorrowedStores(a Analyzer*, summary OwnershipSummary*, header n
             ..
             match fieldDecl.kind as field:
             case dclr.DeclKind.Field:
-                if isOwned(field.type) || hasDefaultDestructor(field.type, 0):
+                if isOwned(field.type) || hasDefaultDestructor(field.type, 0) || not (try typeMayContainBorrowedData(field.type, 0)):
                     continue
                 ..
                 for i := 0 to header.fields.count():
@@ -5475,20 +6049,30 @@ scanOwnershipStatement(a Analyzer*, summary OwnershipSummary*, header nt.Header*
         try scanOwnershipExpression(a, summary, header, value.expr)
     case nt.Stmt.If:
         try scanOwnershipExpression(a, summary, header, value.condition)
+        summary.conditionalDepth = summary.conditionalDepth + 1
         try scanOwnershipStatement(a, summary, header, value.body)
         try scanOwnershipStatement(a, summary, header, value.next)
+        summary.conditionalDepth = summary.conditionalDepth - 1
     case nt.Stmt.Elif:
         try scanOwnershipExpression(a, summary, header, value.condition)
+        summary.conditionalDepth = summary.conditionalDepth + 1
         try scanOwnershipStatement(a, summary, header, value.body)
         try scanOwnershipStatement(a, summary, header, value.next)
+        summary.conditionalDepth = summary.conditionalDepth - 1
     case nt.Stmt.Else:
+        summary.conditionalDepth = summary.conditionalDepth + 1
         try scanOwnershipStatement(a, summary, header, value.body)
+        summary.conditionalDepth = summary.conditionalDepth - 1
     case nt.Stmt.Loop:
         try scanOwnershipExpression(a, summary, header, value.condition)
+        summary.conditionalDepth = summary.conditionalDepth + 1
         try scanOwnershipStatement(a, summary, header, value.body)
+        summary.conditionalDepth = summary.conditionalDepth - 1
     case nt.Stmt.ForLoop:
         try scanOwnershipExpression(a, summary, header, value.bound)
+        summary.conditionalDepth = summary.conditionalDepth + 1
         try scanOwnershipStatement(a, summary, header, value.body)
+        summary.conditionalDepth = summary.conditionalDepth - 1
     case nt.Stmt.Bounded:
         for i := 0 to value.predicates.count(): try scanOwnershipExpression(a, summary, header, value.predicates.get(i)) ..
         try scanOwnershipStatement(a, summary, header, value.body)
@@ -5499,12 +6083,16 @@ scanOwnershipStatement(a Analyzer*, summary OwnershipSummary*, header nt.Header*
         try scanOwnershipExpression(a, summary, header, value.expr)
         try scanOwnershipStatement(a, summary, header, value.body)
     case nt.Stmt.OnError:
+        summary.conditionalDepth = summary.conditionalDepth + 1
         try scanOwnershipExpression(a, summary, header, value.expr)
         try scanOwnershipStatement(a, summary, header, value.body)
+        summary.conditionalDepth = summary.conditionalDepth - 1
     case nt.Stmt.Match:
         try scanOwnershipExpression(a, summary, header, value.expression)
+        summary.conditionalDepth = summary.conditionalDepth + 1
         for i := 0 to value.cases.count(): try scanOwnershipStatement(a, summary, header, (try value.cases.get(i)).body) ..
         try scanOwnershipStatement(a, summary, header, value.elseBody)
+        summary.conditionalDepth = summary.conditionalDepth - 1
     else:
         ret
     ..
@@ -5514,12 +6102,7 @@ collectOwnershipSummary(a Analyzer*, function dclr.Decl*, header nt.Header*, bod
     if function == none || body == none:
         ret
     ..
-    for i := 0 to a.ownershipSummaries.count():
-        if (try a.ownershipSummaries.get(i)).function == function:
-            ret
-        ..
-    ..
-    summary := OwnershipSummary(function=function, consumedParameters=nt.emptyNodeArray[dclr.Decl*](), borrowedStores=nt.emptyNodeArray[BorrowedStore](), returnedBorrowFields=nt.emptyNodeArray[BorrowedReturnFact](), escapingParameters=nt.emptyNodeArray[dclr.Decl*](), unknownEffectParameters=nt.emptyNodeArray[dclr.Decl*](), mutatedParameters=nt.emptyNodeArray[dclr.Decl*](), mutatesGlobal=false, effectCallSites=nt.emptyNodeArray[PointerEffectCallSite]())
+    summary := OwnershipSummary(function=function, consumedParameters=nt.emptyNodeArray[dclr.Decl*](), borrowedStores=nt.emptyNodeArray[BorrowedStore](), returnedBorrowFields=nt.emptyNodeArray[BorrowedReturnFact](), escapingParameters=nt.emptyNodeArray[dclr.Decl*](), unknownEffectParameters=nt.emptyNodeArray[dclr.Decl*](), mutatedParameters=nt.emptyNodeArray[dclr.Decl*](), mutatesGlobal=false, effectCallSites=nt.emptyNodeArray[PointerEffectCallSite](), conditionalDepth=0)
     try scanOwnershipStatement(a, addrof summary, header, body)
     try a.ownershipSummaries.pushRight(ctx.alloc, summary)
 ..
@@ -5567,16 +6150,17 @@ callParameterHasUnknownEffect(a Analyzer*, function dclr.Decl*, parameterIndex u
     case nt.Expr.VarDef: parameter = formal.decl
     else: ret true
     ..
+    summaryIndex u64
+    if ownershipSummaryIndex(a, function, addrof summaryIndex):
+        summary := try a.ownershipSummaries.get(summaryIndex)
+        for j := 0 to summary.unknownEffectParameters.count():
+            if try summary.unknownEffectParameters.get(j) == parameter: ret true ..
+        ..
+        ret false
+    ..
     for i := 0 to a.ownershipSummaries.count():
         summary := try a.ownershipSummaries.get(i)
-        if summary.function == function:
-            for j := 0 to summary.unknownEffectParameters.count():
-                if try summary.unknownEffectParameters.get(j) == parameter:
-                    ret true
-                ..
-            ..
-            ret false
-        ..
+        if summary.function == function: ret false ..
     ..
     ret true
 ..
@@ -5590,21 +6174,19 @@ callParameterMutates(a Analyzer*, function dclr.Decl*, parameterIndex u64) !bool
     case nt.Expr.VarDef: parameter = formal.decl
     else: ret true
     ..
-    for i := 0 to a.ownershipSummaries.count():
-        summary := try a.ownershipSummaries.get(i)
-        if summary.function == function:
-            for j := 0 to summary.mutatedParameters.count():
-                if try summary.mutatedParameters.get(j) == parameter:
-                    ret true
-                ..
-            ..
-            for j := 0 to summary.unknownEffectParameters.count():
-                if try summary.unknownEffectParameters.get(j) == parameter:
-                    ret true
-                ..
-            ..
-            ret false
+    summaryIndex u64
+    if ownershipSummaryIndex(a, function, addrof summaryIndex):
+        summary := try a.ownershipSummaries.get(summaryIndex)
+        for j := 0 to summary.mutatedParameters.count():
+            if try summary.mutatedParameters.get(j) == parameter: ret true ..
         ..
+        for j := 0 to summary.unknownEffectParameters.count():
+            if try summary.unknownEffectParameters.get(j) == parameter: ret true ..
+        ..
+        ret false
+    ..
+    for i := 0 to a.ownershipSummaries.count():
+        if (try a.ownershipSummaries.get(i)).function == function: ret false ..
     ..
     ret true
 ..
@@ -5613,11 +6195,12 @@ functionMutatesGlobal(a Analyzer*, function dclr.Decl*) !bool:
     if function == none || function.sourceBody == none:
         ret true
     ..
+    summaryIndex u64
+    if ownershipSummaryIndex(a, function, addrof summaryIndex):
+        ret (try a.ownershipSummaries.get(summaryIndex)).mutatesGlobal
+    ..
     for i := 0 to a.ownershipSummaries.count():
-        summary := try a.ownershipSummaries.get(i)
-        if summary.function == function:
-            ret summary.mutatesGlobal
-        ..
+        if (try a.ownershipSummaries.get(i)).function == function: ret (try a.ownershipSummaries.get(i)).mutatesGlobal ..
     ..
     ret true
 ..
@@ -5703,13 +6286,19 @@ callConsumesParameter(a Analyzer*, function dclr.Decl*, parameterIndex u64) !boo
     else:
         ret false
     ..
+    summaryIndex u64
+    if ownershipSummaryIndex(a, function, addrof summaryIndex):
+        summary := try a.ownershipSummaries.get(summaryIndex)
+        for j := 0 to summary.consumedParameters.count():
+            if try summary.consumedParameters.get(j) == parameterDecl: ret true ..
+        ..
+        ret false
+    ..
     for i := 0 to a.ownershipSummaries.count():
         summary := try a.ownershipSummaries.get(i)
         if summary.function == function:
             for j := 0 to summary.consumedParameters.count():
-                if try summary.consumedParameters.get(j) == parameterDecl:
-                    ret true
-                ..
+                if try summary.consumedParameters.get(j) == parameterDecl: ret true ..
             ..
         ..
     ..
@@ -5728,10 +6317,10 @@ callEscapeKnown(a Analyzer*, function dclr.Decl*) !bool:
     if function.sourceBody == none:
         ret false
     ..
+    summaryIndex u64
+    if ownershipSummaryIndex(a, function, addrof summaryIndex): ret true ..
     for i := 0 to a.ownershipSummaries.count():
-        if (try a.ownershipSummaries.get(i)).function == function:
-            ret true
-        ..
+        if (try a.ownershipSummaries.get(i)).function == function: ret true ..
     ..
     ret false
 ..
@@ -5744,6 +6333,14 @@ callParameterEscapes(a Analyzer*, function dclr.Decl*, parameterIndex u64) !bool
     match try function.sourceHeader.fields.get(parameterIndex) as formal:
     case nt.Expr.VarDef: parameter = formal.decl
     else: ret false
+    ..
+    summaryIndex u64
+    if ownershipSummaryIndex(a, function, addrof summaryIndex):
+        summary := try a.ownershipSummaries.get(summaryIndex)
+        for j := 0 to summary.escapingParameters.count():
+            if try summary.escapingParameters.get(j) == parameter: ret true ..
+        ..
+        ret false
     ..
     for i := 0 to a.ownershipSummaries.count():
         summary := try a.ownershipSummaries.get(i)
@@ -5767,7 +6364,7 @@ checkBorrowTransferAtCall(a Analyzer*, flow Flow*, function dclr.Decl*, paramete
     case nt.Expr.Move: root = placeRoot(moved.operand)
     else: root = root
     ..
-    if root == none || not (try hasAggregatePath(flow, root, "")) || (try aggregateRootState(flow, root)) != OwnerState.BORROWED:
+    if root == none || not (try hasAggregatePath(flow, root, none)) || (try aggregateRootState(flow, root)) != OwnerState.BORROWED:
         ret
     ..
     a.borrowTransferRoot = root
@@ -5817,6 +6414,7 @@ checkFunction(a Analyzer*, header nt.Header*, body nt.Stmt*, returnType nt.Type*
     ..
     a.currentHeader = header
     flow := Flow(facts=emptyFacts(), booleanFacts=nt.emptyNodeArray[BooleanPathFact](), aggregateFacts=nt.emptyNodeArray[AggregateFieldFact](), borrowOrigins=nt.emptyNodeArray[BorrowOriginFact](), deferred=nt.emptyNodeArray[DeferAction](), onErrors=nt.emptyNodeArray[ErrorAction](), provenance=nt.emptyNodeArray[PointerFact](), terminated=false)
+    defer freeFlow(addrof flow)
     a.returnOwned = ownedResult(returnType, 0)
     if header != none:
         for i := 0 to header.fields.count():
@@ -5852,6 +6450,40 @@ isTemplatedHeader(header nt.Header*) bool:
     ..
 ..
 
+allTrackedAggregateFieldsConsumed(a Analyzer*, flow Flow*, root dclr.Decl*) !bool:
+    if root == none || not (try hasAggregatePath(flow, root, none)):
+        ret false
+    ..
+    declaration := aggregateDeclaration(root.declType, 0)
+    if declaration == none:
+        ret false
+    ..
+    match declaration.kind as kind:
+    case dclr.DeclKind.Struct:
+        if kind.fields.count() == 0:
+            ret false
+        ..
+        for i := 0 to kind.fields.count():
+            field := try kind.fields.get(i)
+            match field.kind as fieldKind:
+            case dclr.DeclKind.Field:
+                # Be conservative around untracked members: a custom
+                # destructor may still own a resource through such a field.
+                if not trackedType(a, fieldKind.type, 0):
+                    ret false
+                ..
+            else:
+                ret false
+            ..
+        ..
+        ret (try aggregateRootState(flow, root)) == OwnerState.CONSUMED
+    case dclr.DeclKind.Alias:
+        ret false
+    else:
+        ret false
+    ..
+..
+
 checkExit(a Analyzer*, flow Flow*, position org.FilePos) !void:
     deferredIndex := flow.deferred.count()
     loop deferredIndex > 0:
@@ -5859,6 +6491,7 @@ checkExit(a Analyzer*, flow Flow*, position org.FilePos) !void:
         action := try flow.deferred.get(deferredIndex)
         if action.conditional:
             actionFlow := try cloneFlowFromPointer(flow)
+            defer freeFlow(addrof actionFlow)
             if action.expression != none: try runCleanupExpression(a, addrof actionFlow, action.expression) ..
             if action.body != none: try checkStatement(a, addrof actionFlow, action.body) ..
             try mergeFlow(flow, addrof actionFlow)
@@ -5869,6 +6502,9 @@ checkExit(a Analyzer*, flow Flow*, position org.FilePos) !void:
     ..
     for i := 0 to flow.facts.length:
         fact := try flow.facts.get(i)
+        if fact.state == OwnerState.LIVE && (try allTrackedAggregateFieldsConsumed(a, flow, fact.declaration)):
+            continue
+        ..
         if gl.SAFETY_FEATURES_ENABLED && hasDefaultDestructor(fact.declaration.declType, 0):
             # Scope unwinding invokes the marked destructor for this still-live
             # value, so it is not an ownership leak.
@@ -5888,12 +6524,14 @@ checkExit(a Analyzer*, flow Flow*, position org.FilePos) !void:
 
 checkThrowingFailure(a Analyzer*, input Flow*, position org.FilePos) !void:
     failure := try cloneFlowFromPointer(input)
+    defer freeFlow(addrof failure)
     index := failure.onErrors.count()
     loop index > 0:
         index = index - 1
         action := try failure.onErrors.get(index)
         if action.conditional:
             handled := try cloneFlowFromPointer(addrof failure)
+            defer freeFlow(addrof handled)
             if action.expression != none: try runCleanupExpression(a, addrof handled, action.expression) ..
             if action.body != none: try checkStatement(a, addrof handled, action.body) ..
             try mergeFlow(addrof failure, addrof handled)
@@ -5928,6 +6566,9 @@ removeErrorAction(flow Flow*, index u64) void:
 ..
 
 removePointerFact(flow Flow*, index u64) void:
+    removed PointerFact
+    unsafe: removed = flow.provenance.data[index] ..
+    freePointerOrigins(addrof removed.origins)
     if index + 1 < flow.provenance.length:
         unsafe:
             for i := index to flow.provenance.length - 1:
@@ -5938,6 +6579,7 @@ removePointerFact(flow Flow*, index u64) void:
     flow.provenance.length = flow.provenance.length - 1
 ..
 
+
 unwindScope(a Analyzer*, flow Flow*, scope u64, exitPosition org.FilePos) !void:
     index := flow.deferred.count()
     loop index > 0:
@@ -5946,6 +6588,7 @@ unwindScope(a Analyzer*, flow Flow*, scope u64, exitPosition org.FilePos) !void:
         if action.scope == scope:
             if action.conditional:
                 actionFlow := try cloneFlowFromPointer(flow)
+                defer freeFlow(addrof actionFlow)
                 if action.expression != none: try runCleanupExpression(a, addrof actionFlow, action.expression) ..
                 if action.body != none: try checkStatement(a, addrof actionFlow, action.body) ..
                 try mergeFlow(flow, addrof actionFlow)
@@ -6044,11 +6687,175 @@ checkRoot(a Analyzer*, root nt.Root*) !void:
     ..
 ..
 
-pub runGraph(files fctx.FileArray, strictChecking bool) !error:
-    if files.count() == 0: ret errs.ok() ..
+freeLocalSafetyDiagnostics(a Analyzer*) void:
+    freeDiagnosticListRelated(addrof a.diagnostics)
+    unsafe: a.diagnostics.free() ..
+..
+
+freeDiagnosticListRelated(diagnostics ls.List[comperr.CompErr]*) void:
+    for i := 0 to diagnostics.count():
+        diagnostic comperr.CompErr
+        unsafe: diagnostic = diagnostics.array.data[i] ..
+        comperr.freeRelatedLocations(addrof diagnostic)
+    ..
+..
+
+checkSafetyFileWork(work SafetyFileWork*) !error:
+    shared := work.shared
+    local := Analyzer(
+        file=work.file,
+        files=work.shared.files,
+        currentHeader=none,
+        borrowTransferRoot=none,
+        borrowTransferAnalyzed=false,
+        destructible=shared.destructible,
+        destructorMethods=shared.destructorMethods,
+        pointerSummaries=shared.pointerSummaries,
+        ownershipSummaries=shared.ownershipSummaries,
+        ownershipSummaryLookup=shared.ownershipSummaryLookup,
+        diagnostics=try ls.new[comperr.CompErr](ctx.alloc, none),
+        hasErrors=false,
+        scope=0,
+        returnOwned=false,
+        genericSpecialization=false,
+        strictChecking=shared.strictChecking,
+        boundedContext=none,
+        pointerSummaryChanged=false,
+        currentPointerSummary=none,
+        currentPointerSummaryDependencies=nt.emptyNodeArray[dclr.Decl*](),
+    )
+    onerror freeLocalSafetyDiagnostics(addrof local)
+    try checkRoot(addrof local, addrof work.file.astRoot)
+    for specializationIndex := 0 to work.file.specializations.count():
+        specialization := try work.file.specializations.get(specializationIndex)
+        if specialization.isFunction:
+            specializationFile := try fileForPath(work.shared.files, specialization.template.module.path)
+            local.file = specializationFile
+            returnType nt.Type* = none
+            match specialization.template.kind as templateKind:
+            case dclr.DeclKind.Function:
+                returnType = templateKind.returnType
+            else:
+                returnType = none
+            ..
+            local.genericSpecialization = true
+            try checkFunction(addrof local, specialization.concreteHeader, specialization.concreteBody, returnType)
+            local.genericSpecialization = false
+            local.file = work.file
+        ..
+    ..
+    unsafe: work.result.diagnostics = local.diagnostics ..
+    work.result.hasErrors = local.hasErrors
+    ret errs.ok()
+..
+
+runParallelSafetyChecks(shared Analyzer*, files fctx.FileArray) !void:
+    futures := try ls.new[fut.Future[error]](ctx.alloc, none)
+    defer futures.free()
+    results := nt.emptyNodeArray[SafetyFileResult*]()
+    for fileIndex := 0 to files.count():
+        file := try files.get(fileIndex)
+        result SafetyFileResult* = try ctx.alloc.allocT[SafetyFileResult](1)
+        result.diagnostics = try ls.new[comperr.CompErr](ctx.alloc, none)
+        result.hasErrors = false
+        try results.pushRight(ctx.alloc, result)
+        work := SafetyFileWork(shared=shared, file=file, result=result)
+        pending := try fut.new[error, SafetyFileWork](ctx.exec, checkSafetyFileWork, work)
+        try futures.pushRight(move pending)
+    ..
+    failure error = errs.ok()
+    for futureIndex := 0 to futures.count():
+        taskResult, awaitError := (try futures.get(futureIndex)).await()
+        if awaitError.nok() && failure.ok(): failure = awaitError ..
+        if taskResult.nok() && failure.ok(): failure = taskResult ..
+    ..
+    for resultIndex := 0 to results.count():
+        result := try results.get(resultIndex)
+        shared.hasErrors = shared.hasErrors || result.hasErrors
+        for diagnosticIndex := 0 to result.diagnostics.count():
+            diagnostic := try result.diagnostics.get(diagnosticIndex)
+            try shared.diagnostics.pushRight(move diagnostic)
+        ..
+        unsafe:
+            result.diagnostics.free()
+            ctx.alloc.free(result)
+        ..
+    ..
+    if results.data != none: ctx.alloc.free(results.data) ..
+    if failure.nok(): throw failure ..
+..
+
+freeSafetySummaryState(shared Analyzer*) void:
+    for i := 0 to shared.pointerSummaries.count():
+        summary PointerSummary
+        unsafe: summary = shared.pointerSummaries.data[i] ..
+        if summary.returnedParameters.data != none: ctx.alloc.free(summary.returnedParameters.data) ..
+        if summary.returnedParameterPaths.data != none: ctx.alloc.free(summary.returnedParameterPaths.data) ..
+        for j := 0 to summary.storedPointers.count():
+            fact PointerStoreFact
+            unsafe: fact = summary.storedPointers.data[j] ..
+            if fact.origins.data != none: ctx.alloc.free(fact.origins.data) ..
+        ..
+        if summary.storedPointers.data != none: ctx.alloc.free(summary.storedPointers.data) ..
+    ..
+    if shared.pointerSummaries.data != none: ctx.alloc.free(shared.pointerSummaries.data) ..
+    for i := 0 to shared.ownershipSummaries.count():
+        summary OwnershipSummary
+        unsafe: summary = shared.ownershipSummaries.data[i] ..
+        if summary.consumedParameters.data != none: ctx.alloc.free(summary.consumedParameters.data) ..
+        if summary.borrowedStores.data != none: ctx.alloc.free(summary.borrowedStores.data) ..
+        if summary.returnedBorrowFields.data != none: ctx.alloc.free(summary.returnedBorrowFields.data) ..
+        if summary.escapingParameters.data != none: ctx.alloc.free(summary.escapingParameters.data) ..
+        if summary.unknownEffectParameters.data != none: ctx.alloc.free(summary.unknownEffectParameters.data) ..
+        if summary.mutatedParameters.data != none: ctx.alloc.free(summary.mutatedParameters.data) ..
+        if summary.effectCallSites.data != none: ctx.alloc.free(summary.effectCallSites.data) ..
+    ..
+    if shared.ownershipSummaries.data != none: ctx.alloc.free(shared.ownershipSummaries.data) ..
+    if shared.destructible.data != none: ctx.alloc.free(shared.destructible.data) ..
+    if shared.destructorMethods.data != none: ctx.alloc.free(shared.destructorMethods.data) ..
+    if shared.currentPointerSummaryDependencies.data != none: ctx.alloc.free(shared.currentPointerSummaryDependencies.data) ..
+    if shared.ownershipSummaryLookup.entries != none: ctx.alloc.free(shared.ownershipSummaryLookup.entries) ..
+    freeDiagnosticListRelated(addrof shared.diagnostics)
+    unsafe: shared.diagnostics.free() ..
+..
+
+logSafetyPhase(name str, elapsedUs u64, silent bool) !void:
+    if silent:
+        ret
+    ..
+    try gl.startLog(log.LogLevel.DEBUG).write("SAFETY PHASE ").write(name).write(": ").writeUint64(elapsedUs).writeLn("µs").end()
+..
+
+fileForPath(files fctx.FileArray, path str) !fctx.FileCtx*:
+    for i := 0 to files.count():
+        file := try files.get(i)
+        if strgs.compare(file.path, path):
+            ret file
+        ..
+    ..
+    throw errs.outOfBounds("safety specialization file is missing from the checked graph")
+..
+
+pub SafetyResult(
+    failure error
+    diagnostics $str
+)
+
+destr SafetyResult.free() void:
+    this.diagnostics.free()
+..
+
+pub runGraphWithDiagnostics(files fctx.FileArray, strictChecking bool, silent bool) !$SafetyResult:
+    if files.count() == 0:
+        ret SafetyResult(failure=errs.ok(), diagnostics=try strgs.alloc(0))
+    ..
+    safetyPathArena = nt.emptyNodeArray[SafetyPathNode*]()
+    safetyPathLockStorage = adsl.new()
+    defer freeSafetyPathArenaNodes()
     first := try files.get(0)
     shared := Analyzer(
         file=first,
+        files=files,
         currentHeader=none,
         borrowTransferRoot=none,
         borrowTransferAnalyzed=false,
@@ -6056,6 +6863,7 @@ pub runGraph(files fctx.FileArray, strictChecking bool) !error:
         destructorMethods=dclr.emptyDeclArray(),
         pointerSummaries=nt.emptyNodeArray[PointerSummary](),
         ownershipSummaries=nt.emptyNodeArray[OwnershipSummary](),
+        ownershipSummaryLookup=OwnershipSummaryLookup(entries=none, capacity=0),
         diagnostics=try ls.new[comperr.CompErr](ctx.alloc, none),
         hasErrors=false,
         scope=0,
@@ -6064,56 +6872,70 @@ pub runGraph(files fctx.FileArray, strictChecking bool) !error:
         strictChecking=strictChecking,
         boundedContext=none,
         pointerSummaryChanged=false,
-        pointerSummariesFinalizing=false,
+        currentPointerSummary=none,
+        currentPointerSummaryDependencies=nt.emptyNodeArray[dclr.Decl*](),
     )
+    defer freeSafetySummaryState(addrof shared)
     # Pass one records which resolved types have destructor methods.
+    phaseStart := time.ticks()
     for i := 0 to files.count():
         file := try files.get(i)
         shared.file = file
         try collectDestructors(addrof shared, addrof file.astRoot)
     ..
+    try logSafetyPhase("destructor collection", time.elapsedUs(phaseStart), silent)
     if gl.SAFETY_FEATURES_ENABLED:
-        try collectPointerSummaries(addrof shared, files, false)
-        try collectPointerSummaries(addrof shared, files, true)
+        phaseStart = time.ticks()
+        try collectPointerSummaries(addrof shared, files)
+        try logSafetyPhase("pointer summaries", time.elapsedUs(phaseStart), silent)
     ..
     if gl.SAFETY_FEATURES_ENABLED:
+        phaseStart = time.ticks()
         for i := 0 to files.count():
             file := try files.get(i)
             shared.file = file
             try collectOwnershipSummaries(addrof shared, addrof file.astRoot)
         ..
+        try logSafetyPhase("ownership summaries", time.elapsedUs(phaseStart), silent)
+        shared.ownershipSummaryLookup = try buildOwnershipSummaryLookup(shared.ownershipSummaries)
+        phaseStart = time.ticks()
         try propagateUnknownPointerEffects(addrof shared)
+        try logSafetyPhase("pointer effect propagation", time.elapsedUs(phaseStart), silent)
     ..
-    # Pass two evaluates ownership flow. Branches clone and join the compact
-    # fact set; loops conservatively join the zero-iteration and body paths.
-    for i := 0 to files.count():
-        file := try files.get(i)
-        shared.file = file
-        try checkRoot(addrof shared, addrof file.astRoot)
-        for j := 0 to file.specializations.count():
-            specialization := try file.specializations.get(j)
-            if specialization.isFunction:
-                specializationFile := try gl.files.get(specialization.template.module.path)
-                shared.file = specializationFile
-                returnType nt.Type* = none
-                match specialization.template.kind as templateKind:
-                case dclr.DeclKind.Function:
-                    returnType = templateKind.returnType
-                else:
-                    returnType = none
-                ..
-                shared.genericSpecialization = true
-                try checkFunction(addrof shared, specialization.concreteHeader, specialization.concreteBody, returnType)
-                shared.genericSpecialization = false
-                shared.file = file
+    # Pass two evaluates ownership flow using private analyzer state per file.
+    phaseStart = time.ticks()
+    try runParallelSafetyChecks(addrof shared, files)
+    try logSafetyPhase("parallel ownership flow", time.elapsedUs(phaseStart), silent)
+    for diagnosticIndex := 0 to shared.diagnostics.count():
+        diagnostic := try shared.diagnostics.get(diagnosticIndex)
+        if diagnostic.file != none && diagnostic.file.collectDiagnostics:
+            severity u8 = 1
+            if diagnostic.sev == comperr.Severity.WARNING:
+                severity = 2
             ..
+            try diagnostic.file.addFrontendDiagnostic(diagnostic.code, diagnostic.msg, diagnostic.help, severity, diagnostic.org.position)
         ..
     ..
+    renderedDiagnostics := try builder.new()
+    defer renderedDiagnostics.free()
     for i := 0 to shared.diagnostics.count():
         diagnostic := try shared.diagnostics.get(i)
-        diagnostic.log()
+        try diagnostic.writeTo(renderedDiagnostics.writer())
     ..
-    if shared.hasErrors: ret errs.failure("ownership safety checking failed") ..
-    ret errs.ok()
+    rendered := try renderedDiagnostics.build()
+    failure := errs.ok()
+    if shared.hasErrors:
+        failure = errs.failure("ownership safety checking failed")
+    ..
+    ret SafetyResult(failure=failure, diagnostics=move rendered)
+..
+
+pub runGraph(files fctx.FileArray, strictChecking bool) !error:
+    result := try runGraphWithDiagnostics(files, strictChecking, false)
+    defer result.free()
+    if result.diagnostics.countBytes() > 0:
+        try gl.startLog(log.LogLevel.DEFAULT).write(result.diagnostics).end()
+    ..
+    ret result.failure
 ..
 

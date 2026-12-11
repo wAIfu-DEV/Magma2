@@ -9,39 +9,42 @@ use "std:cast" as cast
 use "std:errors" as errors
 use "std:checked" as checked
 use "std:writer" as writer
+use "std:strconv" as strconv
 
 const FLAG_OWNED u8 = 1
-const FLAG_BYTE u8 = 2
+const FLAG_INLINE u8 = 2
 
 Segment(
     value str
     flags u8
 )
 
-# Accumulates borrowed and owned string segments before producing one owned string.
+# Accumulates string fragments before producing one owned string.
 pub Builder impl writer.Writer(
     allocator alc.Allocator
     segments ptr
     count u64
     capacity u64
     totalBytes u64
+    direct bool
 )
 
-# Creates an empty builder using a for segment storage and copied strings.
+# Creates an empty builder that allocates segment storage on its first append.
 # @complexity O(1), excluding allocator cost
 # @ownership Release with Builder.free.
 # @example
 #   output := try builder.new()
 pub new() !$Builder:
-    a := ctx.alloc
-    ret try newWithCapacity(8)
+    ret Builder(allocator=ctx.alloc, segments=none, count=0, capacity=0, totalBytes=0, direct=false)
 ..
 
-# Creates an empty builder using a for segment storage and copied strings.
-# Uses the provided chunkCapacity to set initial chunk capacity.
-# This will allocate n chunks that will be filled before reallocation.  
-# Note that appended string's sizes doesn't influence the count of allocations,
-# only the amount of strings appended influence allocation count.
+# Creates a builder that copies each append into a contiguous byte buffer.
+# Borrowed inputs only need to remain valid for the duration of the append.
+pub newDirect() !$Builder:
+    ret Builder(allocator=ctx.alloc, segments=none, count=0, capacity=0, totalBytes=0, direct=true)
+..
+
+# Creates an empty builder and reserves the requested number of segments.
 # @complexity O(1), excluding allocator cost
 # @ownership Release with Builder.free.
 # @example
@@ -57,11 +60,17 @@ pub newWithCapacity(chunkCapacity u64) !$Builder:
         count=0,
         capacity=chunkCapacity,
         totalBytes=0,
+        direct=false,
     )
 ..
 
 Builder.ensureCapacity() !void:
     if this.count < this.capacity:
+        ret
+    ..
+    if this.capacity == 0:
+        this.segments = try this.allocator.allocT[Segment](8)
+        this.capacity = 8
         ret
     ..
     newCapacity := try checked.uMul(this.capacity, 2)
@@ -71,7 +80,34 @@ Builder.ensureCapacity() !void:
     this.capacity = newCapacity
 ..
 
+Builder.appendDirect(s str) !void:
+    byteCount := s.countBytes()
+    if byteCount == 0: ret ..
+    newTotal := try checked.uAdd(this.totalBytes, byteCount)
+    if newTotal > this.capacity:
+        capacity := try checked.uMul(this.capacity, 2)
+        if capacity < 256: capacity = 256 ..
+        if capacity < newTotal: capacity = newTotal ..
+        if this.segments == none:
+            this.segments = try this.allocator.alloc(capacity)
+        else:
+            this.segments = try this.allocator.realloc(this.segments, capacity)
+        ..
+        this.capacity = capacity
+    ..
+    # SAFETY: capacity covers the old contents and the entire appended range.
+    unsafe:
+        destination := cast.utop(cast.ptou(this.segments) + this.totalBytes)
+        mem.copy(strings.toPtr(s), destination, byteCount)
+    ..
+    this.totalBytes = newTotal
+..
+
 Builder.addBorrowed(s str) !void:
+    if this.direct:
+        try this.appendDirect(s)
+        ret
+    ..
     byteCount u64 = s.countBytes()
     newTotal := try checked.uAdd(this.totalBytes, byteCount)
     try this.ensureCapacity()
@@ -86,6 +122,11 @@ Builder.addBorrowed(s str) !void:
 ..
 
 Builder.addOwned(s $str) !void:
+    if this.direct:
+        defer s.free()
+        try this.appendDirect(s)
+        ret
+    ..
     onerror s.free()
     byteCount u64 = s.countBytes()
     newTotal := try checked.uAdd(this.totalBytes, byteCount)
@@ -102,25 +143,18 @@ Builder.addOwned(s $str) !void:
 ..
 
 Builder.addByte(b u8) !void:
-    newTotal := try checked.uAdd(this.totalBytes, 1)
-    try this.ensureCapacity()
-    # SAFETY: ensureCapacity reserves the slot, and FLAG_BYTE makes the ptr-sized
-    # inline payload a byte value rather than an address to dereference.
-    unsafe:
-        segments Segment* = this.segments
-        val ptr = none
-        p u8* = cast.reinterpret[u8](addrof val)
-        *p = b
-        segment := Segment(value=strings.fromPtrNoCopy(val, 0), flags=FLAG_BYTE)
-        segments[this.count] = segment
-    ..
-    this.count = this.count + 1
-    this.totalBytes = newTotal
+    try this.appendCopy(strings.fromPtrNoCopy(addrof b, 1))
 ..
 
-# Appends a borrowed segment without copying it.
-# @complexity Amortized O(1)
-# @ownership s must remain valid until build or reset completes.
+# Appends a decimal unsigned integer using temporary stack storage.
+Builder.appendUint(value u64) !void:
+    buffer := [20]u8
+    text := try strconv.formatUintInto(value, slices.fromPtr(addrof buffer[0], 20))
+    try this.appendCopy(text)
+..
+
+# Appends a borrowed segment, or copies it immediately in direct mode.
+# @ownership In segmented mode, s must remain valid until build or reset completes.
 # @example
 #   try output.appendBorrowed("prefix: ")
 Builder.appendBorrowed(s str) !void:
@@ -129,7 +163,7 @@ Builder.appendBorrowed(s str) !void:
 
 # Transfers an owned string into the builder.
 # @complexity Amortized O(1)
-# @ownership The builder releases s during reset or free.
+# @ownership Direct mode releases s after copying. Segmented mode keeps s until reset or free.
 # @example
 #   try output.appendOwned(ownedText)
 Builder.appendOwned(s $str) !void:
@@ -141,21 +175,28 @@ Builder.appendOwned(s $str) !void:
 # @example
 #   try output.appendCopy(temporaryText)
 Builder.appendCopy(s str) !void:
+    if this.direct:
+        try this.appendDirect(s)
+        ret
+    ..
     byteCount := s.countBytes()
     if byteCount == 0:
         ret
     ..
     newTotal := try checked.uAdd(this.totalBytes, byteCount)
-    # Reserve the segment first so allocation of the owned bytes is the final
-    # fallible operation before committing the segment.
     try this.ensureCapacity()
-    owned str = try strings.copy(s)
-    # SAFETY: ensureCapacity reserves slot count and FLAG_OWNED records its
-    # transferred string for exactly-once cleanup by releaseCopies.
+    # SAFETY: the slot is reserved. Inline bytes fit in the pointer-sized
+    # payload, which buildToBuff reads as bytes without dereferencing it.
     unsafe:
         segments Segment* = this.segments
-        segment := Segment(value=move owned, flags=FLAG_OWNED)
-        segments[this.count] = segment
+        if byteCount <= sizeof ptr:
+            payload ptr = none
+            mem.copy(strings.toPtr(s), addrof payload, byteCount)
+            segments[this.count] = Segment(value=strings.fromPtrNoCopy(payload, byteCount), flags=FLAG_INLINE)
+        else:
+            owned str = try strings.copy(s)
+            segments[this.count] = Segment(value=move owned, flags=FLAG_OWNED)
+        ..
     ..
     this.count = this.count + 1
     this.totalBytes = newTotal
@@ -193,12 +234,16 @@ Builder.buildToBuff(buff u8[]) !void:
         throw errors.wouldOverflow("buildToBuff would overflow buffer")
     ..
 
+    if this.direct:
+        if this.totalBytes > 0:
+            unsafe: mem.copy(this.segments, slices.toPtr(buff), this.totalBytes) ..
+        ..
+        ret
+    ..
+
     out u8* = cast.reinterpret[u8](slices.toPtr(buff))
     offset u64 = 0
     i u64 = 0
-
-    byteBuff := [2]u8
-    byteBuff[1] = 0
 
     # SAFETY: segments contains count initialized entries, totalBytes is their
     # checked byte sum, and result has exactly totalBytes writable bytes.
@@ -208,14 +253,14 @@ Builder.buildToBuff(buff u8[]) !void:
             seg Segment = segments[i]
             s := seg.value
 
-            if (seg.flags & FLAG_BYTE) != 0:
-                p := strings.toPtr(s)
-                byteBuff[0] = *(cast.reinterpret[u8](addrof p))
-                s = strings.fromPtrNoCopy(slices.toPtr(byteBuff), 1)
-            ..
-
             byteCount := s.countBytes()
-            mem.copy(strings.toPtr(s), cast.utop(cast.ptou(out) + offset), byteCount)
+            destination := cast.utop(cast.ptou(out) + offset)
+            if (seg.flags & FLAG_INLINE) != 0:
+                payload := strings.toPtr(s)
+                mem.copy(addrof payload, destination, byteCount)
+            else:
+                mem.copy(strings.toPtr(s), destination, byteCount)
+            ..
             offset = offset + byteCount
             i = i + 1
         ..
@@ -228,9 +273,10 @@ Builder.byteCount() u64:
     ret this.totalBytes
 ..
 
-# Reports whether no segments have been appended.
+# Reports whether the builder has no segments or, in direct mode, no bytes.
 # @complexity O(1)
 Builder.isEmpty() bool:
+    if this.direct: ret this.totalBytes == 0 ..
     ret this.count == 0
 ..
 
@@ -263,7 +309,9 @@ Builder.reset() !void:
 #   output.free()
 destr Builder.free() void:
     this.releaseCopies()
-    this.allocator.free(this.segments)
+    if this.segments != none:
+        this.allocator.free(this.segments)
+    ..
     this.count = 0
     this.capacity = 0
     this.totalBytes = 0

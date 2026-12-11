@@ -14,8 +14,13 @@ pub main() !void:
     if value.isEmpty() == false || value.byteCount() != 0:
         throw errors.failure("new builder is not empty")
     ..
-    try value.ensureCapacity()
+    if value.segments != none || value.capacity != 0:
+        throw errors.failure("new builder allocated segment storage")
+    ..
     try value.appendBorrowed("checked ")
+    if value.segments == none || value.capacity == 0:
+        throw errors.failure("first append did not allocate segment storage")
+    ..
     try value.appendCopy("builder")
     owned := try strings.copy("!")
     try value.appendOwned(move owned)
@@ -39,11 +44,13 @@ pub main() !void:
         throw errors.failure("builder reset changed")
     ..
     output := value.protoBorrow[writer.Writer]()
-    temporary := try strings.copy("writer copy")
-    writeCount := try output.write(temporary)
-    temporary.free()
-    if writeCount != 11:
-        throw errors.failure("builder writer count changed")
+    if true:
+        temporary := try strings.copy("writer copy")
+        defer temporary.free()
+        writeCount := try output.write(temporary)
+        if writeCount != 11:
+            throw errors.failure("builder writer count changed")
+        ..
     ..
     written := try value.build()
     defer written.free()
@@ -54,4 +61,25 @@ pub main() !void:
     try value.addBorrowed("borrowed")
     value.releaseCopies()
     try value.reset()
+    try value.appendBorrowed("[")
+    child := try builder.new()
+    defer child.free()
+    if true:
+        shortText := try strings.copy("12345678")
+        defer shortText.free()
+        try child.appendCopy(shortText)
+    ..
+    try child.addByte(58)
+    try child.appendUint(0)
+    try child.addByte(58)
+    try child.appendUint(18446744073709551615)
+    childText := try child.build()
+    try value.appendOwned(move childText)
+    try child.reset()
+    try value.appendBorrowed("]")
+    transferred := try value.build()
+    defer transferred.free()
+    if strings.compare(transferred, "[12345678:0:18446744073709551615]") == false:
+        throw errors.failure("inline segments changed the output")
+    ..
 ..

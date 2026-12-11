@@ -267,13 +267,16 @@ pub byteAt(s str, idx u64) u8:
 
 # Copies the provided string into a null-terminated C string.
 # @complexity O(N) depending on string size
-# @param a allocator
 # @param s string to copy
 # @returns a null-terminated c-style string
 # @example
 #   cText := try strings.toCstr(text)
 pub toCstr(s str) !$u8*:
-    a := ctx.alloc
+    ret try toCstrA(ctx.alloc, s)
+..
+
+# Copies a string into a null-terminated buffer owned by the given allocator.
+pub toCstrA(a alc.Allocator, s str) !$u8*:
     size u64 = s.countBytes()
     if size == 0 - 1:
         throw err.wouldOverflow("C string allocation size overflow")

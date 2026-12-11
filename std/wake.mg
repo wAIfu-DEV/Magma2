@@ -46,8 +46,9 @@ pub new(strategy u8) !$Wake:
 # @complexity O(1) when a token is available; otherwise blocks
 # @example
 #   try signal.wait()
-Wake.wait() !void:
+Wake.wait() !bool:
     try impl_wake.wait(addrof this.impl)
+    ret true
 ..
 
 # Adds one wake token and wakes one waiter.

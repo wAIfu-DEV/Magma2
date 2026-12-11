@@ -6,6 +6,7 @@ mod compiler_backend
 use "std:time" time
 use "std:errors" errors
 use "std:strings" strings
+use "std:builder" builder
 use "std:stable_list" stable
 use "std:executor" executor
 use "std:future" fut
@@ -20,6 +21,7 @@ pub BackendWork(
     file fctx.FileCtx*
     loweringInputs str
     llvmText str
+    loweringUs u64
 )
 
 pub LoweringTimings(
@@ -55,7 +57,41 @@ LoweringWork(
     work BackendWork*
     isMainPackage bool
     traceErrors bool
+    collectTimings bool
 )
+
+CacheResolveTask(
+    checkedFiles fctx.FileArray
+    cache llvm_cache.Cache*
+    flagExplainCache bool
+    mainFilePath str
+    traceErrors bool
+    result stable.StableList[BackendWork]*
+    elapsedMs u64*
+)
+
+runCacheResolveTask(work CacheResolveTask*) !error:
+    start := time.ticks()
+    resolved := try resolveCacheLookups(work.checkedFiles, work.cache, work.flagExplainCache, work.mainFilePath, work.traceErrors)
+    unsafe:
+        *work.result = move resolved
+        *work.elapsedMs = time.elapsedMs(start)
+    ..
+    ret errors.ok()
+..
+
+pub resolveCacheLookupsAsync(
+    checkedFiles fctx.FileArray
+    cache llvm_cache.Cache*
+    flagExplainCache bool
+    mainFilePath str
+    traceErrors bool
+    result stable.StableList[BackendWork]*
+    elapsedMs u64*
+) !$fut.Future[error]:
+    task := CacheResolveTask(checkedFiles=checkedFiles, cache=cache, flagExplainCache=flagExplainCache, mainFilePath=mainFilePath, traceErrors=traceErrors, result=result, elapsedMs=elapsedMs)
+    ret try fut.new[error, CacheResolveTask](ctx.exec, runCacheResolveTask, task)
+..
 
 runCacheLookup(work CacheLookupWork*) !error:
     unsafe:
@@ -76,20 +112,44 @@ runLoweringFingerprint(work LoweringFingerprintWork*) !error:
 ..
 
 runLowering(work LoweringWork*) !error:
+    startTick u64 = 0
+    if work.collectTimings: startTick = time.ticks() ..
     unsafe: work.work.llvmText = try llvm_lowering.emitModule(work.work.file, work.isMainPackage, work.traceErrors) ..
+    if work.collectTimings:
+        unsafe: work.work.loweringUs = time.elapsedUs(startTick) ..
+    ..
     ret errors.ok()
 ..
 
 markLoweringRole(file fctx.FileCtx*, mainFilePath str, fingerprint str*, traceErrors bool) !void:
-    role := "\nmodule-unit-v1"
+    roleBuilder := try builder.new()
+    defer roleBuilder.free()
     if strings.compare(file.path, mainFilePath):
-        role = "\nmain-package-v1"
+        try roleBuilder.appendBorrowed("\nmain-package-v1")
+    else:
+        try roleBuilder.appendBorrowed("\nmodule-unit-v1")
     ..
     if traceErrors:
-        role = try strings.concat(role, "\nerror-traces-v1")
+        try roleBuilder.appendBorrowed("\nerror-traces-v1")
     else:
-        role = try strings.concat(role, "\nerror-traces-disabled-v1")
+        try roleBuilder.appendBorrowed("\nerror-traces-disabled-v1")
     ..
+    if gl.MODDING_FEATURE:
+        try roleBuilder.appendBorrowed("\nmodding-feature-v1")
+    else:
+        try roleBuilder.appendBorrowed("\nmodding-feature-disabled-v1")
+    ..
+    if gl.naked:
+        try roleBuilder.appendBorrowed("\nnaked-output-v1")
+    else:
+        try roleBuilder.appendBorrowed("\nstandard-output-v1")
+    ..
+    if gl.DLL_OUTPUT:
+        try roleBuilder.appendBorrowed("\ndll-output-v1")
+    else:
+        try roleBuilder.appendBorrowed("\nexecutable-output-v1")
+    ..
+    role := try roleBuilder.build()
     defer role.free()
     tagged := try strings.concat(*fingerprint, role)
     unsafe:
@@ -103,7 +163,11 @@ cleanupFingerprint(value $str) void:
 ..
 
 emptyLookup() !$llvm_cache.Lookup:
-    ret llvm_cache.Lookup(hit=false, bitcode=try strings.alloc(0), reason="")
+    bitcode := try strings.alloc(0)
+    onerror bitcode.free()
+    reason := try strings.alloc(0)
+    onerror reason.free()
+    ret llvm_cache.Lookup(hit=false, bitcode=move bitcode, reason=move reason)
 ..
 
 cleanupLookup(value $llvm_cache.Lookup) void:
@@ -228,7 +292,7 @@ pub resolveCacheLookups(
                 try gl.startLog(log.LogLevel.DEBUG).write("LLVM CACHE MISS ").write(moduleFile.path).write(" (").write(cached.reason).writeLn(")").end()
             ..
             fingerprint := try loweringFingerprints.get(i)
-            unsafe: try pendingModules.push(BackendWork(file=moduleFile, loweringInputs=try strings.copy(*fingerprint), llvmText="")) ..
+            unsafe: try pendingModules.push(BackendWork(file=moduleFile, loweringInputs=try strings.copy(*fingerprint), llvmText="", loweringUs=0)) ..
         ..
     ..
     ret move pendingModules
@@ -252,7 +316,15 @@ newAssemblyFutures(count u64) !$stable.StableList[fut.Future[error]]:
     ret move futures
 ..
 
+logLoweringTiming(work BackendWork*) !void:
+    w := try gl.startLog(log.LogLevel.DEBUG)
+    defer w.end()
+    try w.write("LLVM LOWERED ").writeLn(work.file.path)
+    try w.write("  LOWER ").writeUint64(work.loweringUs).writeLn("µs")
+..
+
 pub lowerPendingModules(
+    checkedFiles fctx.FileArray
     pendingModules stable.StableList[BackendWork]*
     cache llvm_cache.Cache*
     flagOpt u64
@@ -260,20 +332,29 @@ pub lowerPendingModules(
     flagVerbose bool
     mainFilePath str
     traceErrors bool
+    collectTimings bool
 ) !$LoweringTimings:
+    if pendingModules.count() == 0:
+        ret LoweringTimings(loweringMs=0, assemblyWaitMs=0)
+    ..
+    indexStart := time.ticks()
+    defer llvm_lowering.freeStructSpecializationIndexes(checkedFiles)
+    try llvm_lowering.indexStructSpecializations(checkedFiles)
+    indexElapsedMs := time.elapsedMs(indexStart)
     assemblyFutures := try newAssemblyFutures(pendingModules.count())
     defer assemblyFutures.free()
     loweringElapsedMs u64 = 0
+    logModuleTimings := flagDebug || flagVerbose
     if PARALLEL_MODULE_LOWERING:
         lowerFutures := try newLoweringFutures(pendingModules.count())
         defer lowerFutures.free()
         loweringStartTick := time.ticks()
         for i := 0 to pendingModules.count():
             work := try pendingModules.get(i)
-            if flagDebug || flagVerbose:
+            if logModuleTimings:
                 try gl.startLog(log.LogLevel.DEBUG).write("LLVM LOWER ").writeLn(work.file.path).end()
             ..
-            lowerFuture := try fut.new[error, LoweringWork](ctx.exec, runLowering, LoweringWork(work=work, isMainPackage=strings.compare(work.file.path, mainFilePath), traceErrors=traceErrors))
+            lowerFuture := try fut.new[error, LoweringWork](ctx.exec, runLowering, LoweringWork(work=work, isMainPackage=strings.compare(work.file.path, mainFilePath), traceErrors=traceErrors, collectTimings=collectTimings || logModuleTimings))
             onerror cleanupLoweringFuture(move lowerFuture)
             futureSlot := try lowerFutures.get(i)
             unsafe: *futureSlot = move lowerFuture ..
@@ -285,6 +366,7 @@ pub lowerPendingModules(
             lowerResult, lowerError := lowerFuture.await()
             if lowerError.nok(): throw lowerError ..
             if lowerResult.nok(): throw lowerResult ..
+            if logModuleTimings: try logLoweringTiming(work) ..
             assembly := try llvm_cache.assembleAsync(cache, work.file, work.loweringInputs, work.llvmText, flagOpt)
             unsafe: *assemblySlot = move assembly ..
         ..
@@ -293,12 +375,14 @@ pub lowerPendingModules(
         for i := 0 to pendingModules.count():
             assemblySlot := try assemblyFutures.get(i)
             work := try pendingModules.get(i)
-            if flagDebug || flagVerbose:
+            if logModuleTimings:
                 try gl.startLog(log.LogLevel.DEBUG).write("LLVM LOWER ").writeLn(work.file.path).end()
             ..
             loweringStartTick := time.ticks()
             work.llvmText = try llvm_lowering.emitModule(work.file, strings.compare(work.file.path, mainFilePath), traceErrors)
+            if collectTimings || logModuleTimings: work.loweringUs = time.elapsedUs(loweringStartTick) ..
             loweringElapsedMs = loweringElapsedMs + time.elapsedMs(loweringStartTick)
+            if logModuleTimings: try logLoweringTiming(work) ..
             assembly := try llvm_cache.assembleAsync(cache, work.file, work.loweringInputs, work.llvmText, flagOpt)
             unsafe: *assemblySlot = move assembly ..
         ..
@@ -309,7 +393,7 @@ pub lowerPendingModules(
         result := try assembly.await()
         if result.nok(): throw result ..
     ..
-    ret LoweringTimings(loweringMs=loweringElapsedMs, assemblyWaitMs=time.elapsedMs(assemblyWaitStartTick))
+    ret LoweringTimings(loweringMs=indexElapsedMs + loweringElapsedMs, assemblyWaitMs=time.elapsedMs(assemblyWaitStartTick))
 ..
 
 cleanupAssemblyFuture(value $fut.Future[error]) void:

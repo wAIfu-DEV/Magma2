@@ -173,6 +173,10 @@ printType(type nt.Type*, level u64) !void:
         try printType(value.returnType, level + 2)
     case nt.Type.CompilerKnown:
         try writeNamedLine(level, "Type.CompilerKnown ", value.name)
+    case nt.Type.IntAny:
+        try writeLine(level, "Type.IntAny")
+    case nt.Type.FloatAny:
+        try writeLine(level, "Type.FloatAny")
     case nt.Type.Void:
         try writeLine(level, "Type.Void")
     ..
@@ -420,6 +424,10 @@ printExpr(expression nt.Expr*, level u64) !void:
         try writeIdLine(level, "Expression.Unary op ", value.op)
         try printType(value.type, level + 1)
         try printExpr(value.operand, level + 1)
+    case nt.Expr.TypeInfo:
+        try writeLine(level, "Expression.TypeInfo")
+        try printType(value.type, level + 1)
+        try printType(value.operand, level + 1)
     case nt.Expr.Sizeof:
         try writeLine(level, "Expression.Sizeof")
         try printType(value.type, level + 1)

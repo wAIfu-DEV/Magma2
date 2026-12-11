@@ -12,6 +12,7 @@ use "shared/origin" org
 use "std:atomic" atomic
 use "std:read_write_lock" rwlock
 use "std:strings" strgs
+use "std:memory" mem
 
 
 pub alias ModuleId = u64
@@ -150,6 +151,7 @@ pub Decl(
     # Parser-created declarations share this node when their name is used.
     declType nt.Type*
     isPublic bool
+    exportName str
     isImplicitContext bool
     semanticState u8
     sourcePos org.FilePos
@@ -186,11 +188,43 @@ pub union DeclKind(
     Alias(name str, target nt.Type*)
     Union(name str, scope Scope*, variants DeclArray, implements nt.NodeArray[nt.Type*])
     Enum(name str, backing nt.Type*, scope Scope*, variants DeclArray)
-    Proto(name str, scope Scope*, methods DeclArray)
+    Proto(name str, scope Scope*, methods DeclArray, implements nt.NodeArray[nt.Type*])
     UnionVariant(name str, fields DeclArray, unionType nt.Type*)
     EnumVariant(name str, type nt.Type*)
     TypeParameter(name str, index u64)
 )
+
+pub declarationName(declaration Decl*) str:
+    match declaration.kind as kind:
+    case DeclKind.Module:
+        ret kind.name
+    case DeclKind.Variable:
+        ret kind.name
+    case DeclKind.Argument:
+        ret kind.name
+    case DeclKind.Function:
+        ret kind.name
+    case DeclKind.Field:
+        ret kind.name
+    case DeclKind.Struct:
+        ret kind.name
+    case DeclKind.Alias:
+        ret kind.name
+    case DeclKind.Union:
+        ret kind.name
+    case DeclKind.Enum:
+        ret kind.name
+    case DeclKind.Proto:
+        ret kind.name
+    case DeclKind.UnionVariant:
+        ret kind.name
+    case DeclKind.EnumVariant:
+        ret kind.name
+    case DeclKind.TypeParameter:
+        ret kind.name
+    ..
+    ret "?"
+..
 
 getTypeDecl(t nt.Type*) !Decl*:
     match t as tx:
@@ -317,6 +351,14 @@ pub initResolver() !void:
         modulesLock=rwlock.new()
         pathToModLock=rwlock.new()
     )
+..
+
+# LSP analyses use a distinct allocation generation. Drop the process-global
+# roots before the next run initializes resolver storage in its generation.
+pub resetResolver() void:
+    resolverData = mem.zeroValue[Resolver]()
+    isInit.store(0)
+    implicitCoreModule = none
 ..
 
 pub getModule(id ModuleId) !Module*:
@@ -451,6 +493,7 @@ registerDeclLocked(module Module*, name str, scope ScopeId, kind DeclKind) !Decl
         module=module,
         declType=none,
         isPublic=false,
+        exportName="",
         isImplicitContext=false,
         semanticState=0,
         sourcePos=org.FilePos(line=0, column=0),

@@ -155,6 +155,10 @@ appendType(out builder.Builder*, type nt.Type*, depth u64) !void:
     case nt.Type.CompilerKnown:
         try field(out, "compiler-known")
         try field(out, value.name)
+    case nt.Type.IntAny:
+        throw "internal error: intAny reached LLVM cache fingerprinting"
+    case nt.Type.FloatAny:
+        throw "internal error: floatAny reached LLVM cache fingerprinting"
     case nt.Type.Void:
         try field(out, "void")
     ..
@@ -282,6 +286,9 @@ appendExpr(out builder.Builder*, expression nt.Expr*, depth u64) !void:
         try field(out, value.nameValue)
         try field(out, value.nameError)
         try appendExpr(out, value.call, depth + 1)
+    case nt.Expr.TypeInfo:
+        try field(out, "typeinfo-v1")
+        try appendType(out, value.operand, 0)
     case nt.Expr.Sizeof:
         try field(out, "sizeof")
         try appendType(out, value.operand, 0)
@@ -460,6 +467,8 @@ appendGlobal(out builder.Builder*, statement nt.GlobalStmt*) !void:
             ret
         ..
         try field(out, "public-function")
+        try boolean(out, value.isDestructor)
+        try boolean(out, value.header.decl != none && value.header.decl.defaultDestructor)
         try appendHeader(out, value.header)
         try appendType(out, value.retType, 0)
         try boolean(out, value.noContext)
@@ -580,15 +589,11 @@ pub fingerprint(file fctx.FileCtx*) !$str:
     ret try digestString(serialized)
 ..
 
-appendDependencyGraph(out builder.Builder*, file fctx.FileCtx*, visited ls.List[str]*, cache FingerprintCache*) !void:
-    for i := 0 to visited.count():
-        prior := try visited.get(i)
-        if strings.compare(prior, file.path):
-            ret
-        ..
+appendDependencyGraph(out builder.Builder*, file fctx.FileCtx*, visited hm.HashMap[bool]*, cache FingerprintCache*) !void:
+    if visited.contains(file.path):
+        ret
     ..
-    ownedPath := try strings.copy(file.path)
-    try visited.pushRight(move ownedPath)
+    try visited.set(file.path, true)
     interface := try cachedFingerprint(cache, file)
     defer interface.free()
     try field(out, file.path)
@@ -603,7 +608,7 @@ appendDependencyGraph(out builder.Builder*, file fctx.FileCtx*, visited ls.List[
 pub dependenciesFingerprint(file fctx.FileCtx*, cache FingerprintCache*) !$str:
     output := try builder.new()
     defer output.free()
-    visited := try ls.new[str](ctx.alloc, none)
+    visited := try hm.new[bool](16, none)
     defer visited.free()
     for i := 0 to file.imports.count():
         importedPath := try file.imports.get(i)
@@ -708,6 +713,8 @@ appendLocalBodies(out builder.Builder*, statement nt.GlobalStmt*) !void:
     match statement as value:
     case nt.GlobalStmt.Function:
         try field(out, "local-function-body")
+        try boolean(out, value.isDestructor)
+        try boolean(out, value.header.decl != none && value.header.decl.defaultDestructor)
         try appendStmt(out, value.body, 0)
     case nt.GlobalStmt.Method:
         try appendLocalBodies(out, value.methodBody)
@@ -722,16 +729,20 @@ appendLocalBodies(out builder.Builder*, statement nt.GlobalStmt*) !void:
 pub loweringInputsFingerprint(file fctx.FileCtx*, cache FingerprintCache*, visibleFingerprint str) !$str:
     output := try builder.new()
     defer output.free()
+    # argv[0] identifies the running compiler binary for this cache key.
+    try field(addrof output, gl.compilerPath)
     dependencies := try dependenciesFingerprint(file, cache)
     defer dependencies.free()
     try field(addrof output, dependencies)
-    # Protocol payload sizes can depend on implementations outside this
-    # module's dependency closure. The shared, path-sorted source fingerprint
-    # is computed once per compilation and included here.
+    # Reflection embeds transitive field metadata from visible modules.
+    # Reuse the shared source fingerprint.
     try field(addrof output, visibleFingerprint)
-    for i := 0 to file.astRoot.statements.count():
-        try appendLocalBodies(addrof output, file.astRoot.statements.get(i))
-    ..
+    # Interface fingerprinting already serializes this module's declarations
+    # and local bodies. Reuse that digest instead of walking every body again
+    # while constructing the lowering key.
+    localFingerprint := try cachedFingerprint(cache, file)
+    defer localFingerprint.free()
+    try field(addrof output, localFingerprint)
     specializationKeys := try ls.new[str](ctx.alloc, none)
     defer specializationKeys.free()
     for i := 0 to file.specializations.count():

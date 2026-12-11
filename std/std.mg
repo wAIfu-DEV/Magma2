@@ -44,6 +44,7 @@ pub use "std:list" list
 pub use "std:llvm" llvm_ir
 pub use "std:locker" locker
 pub use "std:memory" memory
+pub use "std:modding" modding
 pub use "std:mutex" mutex
 pub use "std:percent" uri
 pub use "std:process" process

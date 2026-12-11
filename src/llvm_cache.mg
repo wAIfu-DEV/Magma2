@@ -20,6 +20,7 @@ use "std:errors" errs
 use "std:list" ls
 
 use "shared/filectx" fctx
+use "compiler_platform" platform
 
 const SCHEMA str = "magma-bitcode-cache-v6"
 const DIGEST_HEX_BYTES u64 = 40
@@ -29,7 +30,6 @@ pub Cache(
     identityRoot str
     version str
     targetTriple str
-    discardedIncompatible bool
 )
 
 pub Lookup(
@@ -93,44 +93,17 @@ join2(left str, right str) !$str:
     ret try path.join([]str(left, right))
 ..
 
-markerMatches(path str, version str) bool:
-    prior str, readError error = fs.readFile(path)
-    if readError.nok():
-        prior.free()
-        ret false
-    ..
-    defer prior.free()
-    ret strings.compare(prior, version)
-..
-
 pub open(invocationCwd str, compilerVersion str, targetTriple str) !$Cache:
     cacheRoot := try join2(invocationCwd, ".magma")
     defer cacheRoot.free()
-    currentVersionFile := try join2(cacheRoot, "compiler-version")
-    defer currentVersionFile.free()
-    currentInfo fs.Metadata, currentInfoError error = fs.metadata(currentVersionFile)
-    discardedIncompatible := false
-    if currentInfoError.ok():
-        if markerMatches(currentVersionFile, compilerVersion) == false:
-            discardedIncompatible = true
-            # Invalidate old compiler/LLVM namespaces. A cleanup failure is
-            # harmless: the versioned directory below cannot hit them.
-            fs.removeTree(cacheRoot)
-        ..
-    ..
-    try fs.makeDirs(cacheRoot)
-    currentVersionTemp := try join2(cacheRoot, "compiler-version.tmp")
-    defer currentVersionTemp.free()
-    try fs.writeFile(currentVersionTemp, compilerVersion)
-    try fs.replace(currentVersionTemp, currentVersionFile)
+    # Each compiler and target uses its own namespace. Other processes may
+    # still be linking against earlier namespaces.
     versionDigest := try stringDigest(compilerVersion)
     defer versionDigest.free()
     namespace := try strings.concat("v-", versionDigest)
     defer namespace.free()
     root := try join2(cacheRoot, namespace)
     defer root.free()
-    versionFile := try join2(root, "compiler-version")
-    defer versionFile.free()
     try fs.makeDirs(root)
     modulesDir := try join2(root, "modules")
     defer modulesDir.free()
@@ -139,17 +112,13 @@ pub open(invocationCwd str, compilerVersion str, targetTriple str) !$Cache:
     defer thinLtoInputsDir.free()
     try fs.makeDirs(thinLtoInputsDir)
 
-    tempVersion := try join2(root, "compiler-version.tmp")
-    defer tempVersion.free()
-    try fs.writeFile(tempVersion, compilerVersion)
-    try fs.replace(tempVersion, versionFile)
     rootCopy := try strings.copy(root)
     identityRoot str, identityError error = fs.canonicalize(invocationCwd)
     if identityError.nok():
         rootCopy.free()
         throw identityError
     ..
-    ret Cache(root=move rootCopy, identityRoot=move identityRoot, version=try strings.copy(compilerVersion), targetTriple=try strings.copy(targetTriple), discardedIncompatible=discardedIncompatible)
+    ret Cache(root=move rootCopy, identityRoot=move identityRoot, version=try strings.copy(compilerVersion), targetTriple=try strings.copy(targetTriple))
 ..
 
 destr Cache.close() !void:
@@ -250,11 +219,16 @@ metaPrefix(cache Cache*, module str, file fctx.FileCtx*, interfaceFingerprint st
 ..
 
 miss(reason str) !$Lookup:
-    ret Lookup(hit=false, bitcode=try strings.alloc(0), reason=reason)
+    bitcode := try strings.alloc(0)
+    onerror bitcode.free()
+    ownedReason := try strings.copy(reason)
+    onerror ownedReason.free()
+    ret Lookup(hit=false, bitcode=move bitcode, reason=move ownedReason)
 ..
 
 destr Lookup.close() void:
     this.bitcode.free()
+    this.reason.free()
 ..
 
 removeQuietly(path str) void:
@@ -368,8 +342,8 @@ pub lookup(cache Cache*, file fctx.FileCtx*, interfaceFingerprint str) !$Lookup:
         sourceStart := interfaceStart - (DIGEST_HEX_BYTES + 1)
         storedSourceDigest := try strings.substring(metadata, sourceStart, sourceStart + DIGEST_HEX_BYTES)
         defer storedSourceDigest.free()
-        storedInterfaceDigest := try strings.substring(metadata, interfaceStart, interfaceStart + DIGEST_HEX_BYTES)
-        defer storedInterfaceDigest.free()
+        storedLoweringFingerprint := try strings.substring(metadata, interfaceStart, interfaceStart + interfaceFingerprint.countBytes())
+        defer storedLoweringFingerprint.free()
         currentSourceDigest := try stringDigest(file.content)
         defer currentSourceDigest.free()
         removeQuietly(metaPath)
@@ -383,8 +357,16 @@ pub lookup(cache Cache*, file fctx.FileCtx*, interfaceFingerprint str) !$Lookup:
         if strings.compare(storedSourceDigest, currentSourceDigest) == false:
             ret try miss("source content changed")
         ..
-        if strings.compare(storedInterfaceDigest, interfaceFingerprint) == false:
-            ret try miss("public dependency changed")
+        if strings.compare(storedLoweringFingerprint, interfaceFingerprint) == false:
+            first := try strings.concat("lowering fingerprint changed (stored ", storedLoweringFingerprint)
+            defer first.free()
+            second := try strings.concat(first, "; current ")
+            defer second.free()
+            third := try strings.concat(second, interfaceFingerprint)
+            defer third.free()
+            reason := try strings.concat(third, ")")
+            defer reason.free()
+            ret try miss(reason)
         ..
         ret try miss("cache schema, compiler, or source metadata changed")
     ..
@@ -440,7 +422,10 @@ pub lookup(cache Cache*, file fctx.FileCtx*, interfaceFingerprint str) !$Lookup:
     #     removeQuietly(bitcodePath)
     #     ret try miss("bitcode failed LLVM validation")
     # ..
-    ret Lookup(hit=true, bitcode=move bitcode, reason="hit")
+    onerror bitcode.free()
+    reason := try strings.copy("hit")
+    onerror reason.free()
+    ret Lookup(hit=true, bitcode=move bitcode, reason=move reason)
 ..
 
 pub lookupRecover(cache Cache*, file fctx.FileCtx*, interfaceFingerprint str) !$Lookup:
@@ -589,7 +574,7 @@ pub linkModulesToIR(cache Cache*, files fctx.FileArray, optimizationLevel u64, o
     try fs.replace(outputTemp, outputPath)
 ..
 
-pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threadCount u64, outputPath str, produceExecutable bool) !void:
+pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threadCount u64, outputPath str, produceExecutable bool, produceSharedLibrary bool) !void:
     executable := "clang"
     linkInputBuilder := try builder.new()
     defer linkInputBuilder.free()
@@ -597,6 +582,8 @@ pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threa
     linkMode := "relocatable"
     if produceExecutable:
         linkMode = "executable"
+    elif produceSharedLibrary:
+        linkMode = "shared-library"
     ..
     try appendLinkField(addrof linkInputBuilder, linkMode)
     try appendLinkField(addrof linkInputBuilder, cache.targetTriple)
@@ -628,6 +615,12 @@ pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threa
     outputSuffix := ".o"
     if produceExecutable:
         outputSuffix = ".exe"
+    elif produceSharedLibrary:
+        if platform.isWindows():
+            outputSuffix = ".dll"
+        else:
+            outputSuffix = ".so"
+        ..
     ..
     keyedName := try strings.concat(keyedNamePrefix, outputSuffix)
     defer keyedName.free()
@@ -670,8 +663,13 @@ pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threa
     thinLtoJobsArgument := try strings.concat("-Wl,--thinlto-jobs=", thinLtoJobs)
     defer thinLtoJobsArgument.free()
     try arguments.pushRight(try strings.copy(thinLtoJobsArgument))
-    if produceExecutable == false:
+    if produceSharedLibrary:
+        try arguments.pushRight(try strings.copy("-shared"))
+    elif produceExecutable == false:
         try arguments.pushRight(try strings.copy("-r"))
+    ..
+    if platform.isWindows() && produceExecutable:
+        try arguments.pushRight(try strings.copy("-municode"))
     ..
     optimizationFlag := try strings.concat("-O", optimization)
     defer optimizationFlag.free()

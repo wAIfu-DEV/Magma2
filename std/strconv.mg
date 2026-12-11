@@ -5,6 +5,7 @@ use "std:allocator" as alc
 use "std:strings" as strings
 use "std:errors" as errors
 use "std:cast" as cast
+use "std:slices" as slices
 
 # Parses a non-empty decimal string as u64.
 # @complexity O(N)
@@ -51,24 +52,33 @@ pub parseBool(s str) !bool:
 # @example
 #   text := try strconv.formatUint(a, 42)
 pub formatUint(value u64) !$str:
-    a := ctx.alloc
-    remaining := value
-    digits u64 = 1
-    tmp := value
-    loop tmp >= 10:
-        tmp = tmp / 10
-        digits = digits + 1
+    buffer := [20]u8
+    ret try strings.copy(try formatUintInto(value, slices.fromPtr(addrof buffer[0], 20)))
+..
+
+# Formats value into caller-owned storage and borrows the written suffix.
+# The buffer must have room for 20 bytes.
+pub formatUintInto(value u64, buffer u8[]) !str:
+    if buffer.count() < 20:
+        throw errors.invalidArgument("decimal buffer must have at least 20 bytes")
     ..
-    result str = try strings.alloc(digits)
-    out u8* = strings.toPtr(result)
-    i := digits
-    loop i > 0:
+    remaining := value
+    i u64 = 20
+
+    
+    loop true:
         i = i - 1
-        # SAFETY: out spans digits bytes and the loop maintains i < digits.
-        unsafe:
-            out[i] = cast.u64to8((remaining % 10) + 48)
+        bounded i < buffer.count():
+            buffer[i] = cast.u64to8((remaining % 10) + 48)
         ..
         remaining = remaining / 10
+        if remaining == 0:
+            break
+        ..
     ..
-    ret move result
+    # JESUS CHRIST
+    unsafe:
+        base := addrof buffer[i]
+        ret strings.fromPtrNoCopy(base, 20 - i)
+    ..
 ..

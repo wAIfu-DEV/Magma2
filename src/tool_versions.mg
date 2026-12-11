@@ -47,6 +47,21 @@ pub awaitToolVersion(value $fut.Future[str]) !$str:
     ret try value.await()
 ..
 
+# Consumes an optional probe future. LSP runs return empty version fields
+# without starting a subprocess; CLI runs await and decode the active probe.
+pub awaitToolVersionsIfActive(value $fut.Future[str]) !$ToolVersions:
+    if value.state == none:
+        ignored u64 = try value.task.await()
+        ret ToolVersions(
+            llvmVersionText=try strings.alloc(0),
+            optVersionText=try strings.alloc(0),
+            clangVersionText=try strings.alloc(0),
+        )
+    ..
+    encoded := try awaitToolVersion(move value)
+    ret try decodeToolVersions(move encoded)
+..
+
 awaitAndFreeToolVersion(value $fut.Future[str]) !bool:
     output := try awaitToolVersion(move value)
     output.free()
@@ -59,7 +74,8 @@ pub discardToolVersionFuture(value $fut.Future[str]) void:
     awaitError = awaitError
 ..
 
-pub decodeToolVersions(encoded str) !$ToolVersions:
+pub decodeToolVersions(encoded $str) !$ToolVersions:
+    defer encoded.free()
     parts := try strings.split(encoded, "\n--MAGMA-TOOL-VERSION--\n")
     defer parts.free()
     if parts.size != 3: throw errors.invalidArgument("invalid tool version result") ..

@@ -8,6 +8,7 @@ mod link_checker
 use "std:strings" strgs
 use "std:path" path
 use "std:list" ls
+use "std:hash_map" hm
 use "std:errors" errs
 use "std:time" time
 use "std:strconv" strconv
@@ -41,17 +42,28 @@ Checker(
     checkingSpecialization bool
     unsafeDepth u64
     callDiagnosticPos org.FilePos
+    callDiagnosticStart u64
+    callDiagnosticEnd u64
+    hasCallDiagnosticSpan bool
+    callArgumentSpans nt.NodeArray[nt.SourceSpan]
     callSignaturePos org.FilePos
     callSignatureFile fctx.FileCtx*
     hasCallDiagnostic bool
     failurePos org.FilePos
     hasFailurePos bool
+    failureSourceStart u64
+    failureSourceEnd u64
+    hasFailureSourceSpan bool
 )
 
 CallResolution(kind nt.CallKind, target dclr.Decl*)
 
 CallDiagnosticState(
     position org.FilePos
+    sourceStart u64
+    sourceEnd u64
+    hasSourceSpan bool
+    argumentSpans nt.NodeArray[nt.SourceSpan]
     signaturePos org.FilePos
     signatureFile fctx.FileCtx*
     active bool
@@ -60,6 +72,10 @@ CallDiagnosticState(
 saveCallDiagnostic(c Checker*) CallDiagnosticState:
     ret CallDiagnosticState(
         position=c.callDiagnosticPos,
+        sourceStart=c.callDiagnosticStart,
+        sourceEnd=c.callDiagnosticEnd,
+        hasSourceSpan=c.hasCallDiagnosticSpan,
+        argumentSpans=c.callArgumentSpans,
         signaturePos=c.callSignaturePos,
         signatureFile=c.callSignatureFile,
         active=c.hasCallDiagnostic,
@@ -68,13 +84,33 @@ saveCallDiagnostic(c Checker*) CallDiagnosticState:
 
 restoreCallDiagnostic(c Checker*, state CallDiagnosticState) void:
     c.callDiagnosticPos = state.position
+    c.callDiagnosticStart = state.sourceStart
+    c.callDiagnosticEnd = state.sourceEnd
+    c.hasCallDiagnosticSpan = state.hasSourceSpan
+    c.callArgumentSpans = state.argumentSpans
     c.callSignaturePos = state.signaturePos
     c.callSignatureFile = state.signatureFile
     c.hasCallDiagnostic = state.active
 ..
 
+callTargetPosition(expression nt.Expr*, fallback org.FilePos) org.FilePos:
+    if expression == none:
+        ret fallback
+    ..
+    match expression as value:
+    case nt.Expr.Named:
+        ret value.sourcePos
+    case nt.Expr.MemberAccess:
+        ret callTargetPosition(value.member, fallback)
+    case nt.Expr.GenericApply:
+        ret callTargetPosition(value.owner, fallback)
+    else:
+        ret fallback
+    ..
+..
+
 makeNodeType(c Checker*, value nt.Type) !nt.Type*:
-    id := try c.file.astNodes.push(value.proto[nt.Node]())
+    id := try c.file.astNodes.push(try value.proto[nt.Node]())
     node := try c.file.astNodes.get(id)
     ret try node.implBorrow[nt.Type]()
 ..
@@ -84,6 +120,8 @@ setCallFailureContext(c Checker*, expression nt.Expr*) !void:
         ret
     ..
     c.hasCallDiagnostic = false
+    c.hasCallDiagnosticSpan = false
+    c.callArgumentSpans = nt.emptySourceSpanArray()
     c.callSignatureFile = none
     match expression as value:
     case nt.Expr.DirectCall:
@@ -101,7 +139,11 @@ setCallFailureContext(c Checker*, expression nt.Expr*) !void:
             c.hasCallDiagnostic = true
         ..
     case nt.Expr.IndirectCall:
-        c.callDiagnosticPos = value.sourcePos
+        c.callDiagnosticPos = callTargetPosition(value.owner, value.sourcePos)
+        c.callDiagnosticStart = value.sourceStart
+        c.callDiagnosticEnd = value.sourceEnd
+        c.hasCallDiagnosticSpan = value.sourceEnd > value.sourceStart
+        c.callArgumentSpans = value.argumentSpans
         declaration := callableDeclaration(expression)
         if declaration != none:
             c.callSignaturePos = declaration.sourcePos
@@ -109,7 +151,11 @@ setCallFailureContext(c Checker*, expression nt.Expr*) !void:
             c.hasCallDiagnostic = true
         ..
     case nt.Expr.TemplatedIndirectCall:
-        c.callDiagnosticPos = value.sourcePos
+        c.callDiagnosticPos = callTargetPosition(value.owner, value.sourcePos)
+        c.callDiagnosticStart = value.sourceStart
+        c.callDiagnosticEnd = value.sourceEnd
+        c.hasCallDiagnosticSpan = value.sourceEnd > value.sourceStart
+        c.callArgumentSpans = value.argumentSpans
         declaration := callableDeclaration(expression)
         if declaration != none:
             c.callSignaturePos = declaration.sourcePos
@@ -131,7 +177,7 @@ cloneName(c Checker*, source nt.Name*) !nt.Name*:
     ..
     match source as value:
     case nt.Name.Simple:
-        id := try c.file.astNodes.push(nt.Name.Simple(name=value.name).proto[nt.Node]())
+        id := try c.file.astNodes.push(try nt.Name.Simple(name=value.name).proto[nt.Node]())
         node := try c.file.astNodes.get(id)
         ret try node.implBorrow[nt.Name]()
     case nt.Name.Composite:
@@ -139,7 +185,7 @@ cloneName(c Checker*, source nt.Name*) !nt.Name*:
         for i := 0 to value.names.count():
             try names.pushRight(ctx.alloc, try value.names.get(i))
         ..
-        id := try c.file.astNodes.push(nt.Name.Composite(names=move names).proto[nt.Node]())
+        id := try c.file.astNodes.push(try nt.Name.Composite(names=move names).proto[nt.Node]())
         node := try c.file.astNodes.get(id)
         ret try node.implBorrow[nt.Name]()
     ..
@@ -184,6 +230,10 @@ cloneType(c Checker*, source nt.Type*) !nt.Type*:
         ret try makeNodeType(c, nt.Type.Function(args=move args, returnType=try cloneType(c, value.returnType), noContext=value.noContext))
     case nt.Type.CompilerKnown:
         ret try makeNodeType(c, nt.Type.CompilerKnown(name=value.name, resolvedValue=value.resolvedValue))
+    case nt.Type.IntAny:
+        ret try makeNodeType(c, nt.Type.IntAny())
+    case nt.Type.FloatAny:
+        ret try makeNodeType(c, nt.Type.FloatAny())
     case nt.Type.Void:
         ret try makeNodeType(c, nt.Type.Void(x=value.x))
     ..
@@ -198,19 +248,19 @@ cloneLiteral(c Checker*, source nt.Literal*) !nt.Literal*:
     id u64 = 0
     match local as value:
     case nt.Literal.None:
-        id = try c.file.astNodes.push(nt.Literal.None().proto[nt.Node]())
+        id = try c.file.astNodes.push(try nt.Literal.None().proto[nt.Node]())
     case nt.Literal.String:
-        id = try c.file.astNodes.push(nt.Literal.String(value=value.value).proto[nt.Node]())
+        id = try c.file.astNodes.push(try nt.Literal.String(value=value.value).proto[nt.Node]())
     case nt.Literal.Number:
-        id = try c.file.astNodes.push(nt.Literal.Number(value=value.value).proto[nt.Node]())
+        id = try c.file.astNodes.push(try nt.Literal.Number(value=value.value).proto[nt.Node]())
     case nt.Literal.HexNumber:
-        id = try c.file.astNodes.push(nt.Literal.HexNumber(value=value.value).proto[nt.Node]())
+        id = try c.file.astNodes.push(try nt.Literal.HexNumber(value=value.value).proto[nt.Node]())
     case nt.Literal.Boolean:
-        id = try c.file.astNodes.push(nt.Literal.Boolean(value=value.value).proto[nt.Node]())
+        id = try c.file.astNodes.push(try nt.Literal.Boolean(value=value.value).proto[nt.Node]())
     case nt.Literal.Char8:
-        id = try c.file.astNodes.push(nt.Literal.Char8(value=value.value).proto[nt.Node]())
+        id = try c.file.astNodes.push(try nt.Literal.Char8(value=value.value).proto[nt.Node]())
     case nt.Literal.Char32:
-        id = try c.file.astNodes.push(nt.Literal.Char32(value=value.value).proto[nt.Node]())
+        id = try c.file.astNodes.push(try nt.Literal.Char32(value=value.value).proto[nt.Node]())
     ..
     node := try c.file.astNodes.get(id)
     ret try node.implBorrow[nt.Literal]()
@@ -224,7 +274,7 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
     case nt.Expr.Empty:
         ret try makeNodeExpression(c, nt.Expr.Empty())
     case nt.Expr.Literal:
-        ret try makeNodeExpression(c, nt.Expr.Literal(type=try cloneType(c, value.type), literal=try cloneLiteral(c, value.literal)))
+        ret try makeNodeExpression(c, nt.Expr.Literal(type=try cloneType(c, value.type), literal=try cloneLiteral(c, value.literal), sourcePos=value.sourcePos, sourceStart=value.sourceStart, sourceEnd=value.sourceEnd))
     case nt.Expr.Zero:
         ret try makeNodeExpression(c, nt.Expr.Zero(type=try cloneType(c, value.type), sourcePos=value.sourcePos))
     case nt.Expr.Named:
@@ -238,7 +288,7 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
         ..
         ret try makeNodeExpression(c, nt.Expr.InferredStructConstructor(type=try cloneType(c, value.type), decl=value.decl, args=move arguments, sourcePos=value.sourcePos))
     case nt.Expr.MemberAccess:
-        ret try makeNodeExpression(c, nt.Expr.MemberAccess(type=try cloneType(c, value.type), owner=try cloneExpression(c, value.owner), member=try cloneExpression(c, value.member), category=value.category, isProtoMethod=value.isProtoMethod))
+        ret try makeNodeExpression(c, nt.Expr.MemberAccess(type=try cloneType(c, value.type), owner=try cloneExpression(c, value.owner), member=try cloneExpression(c, value.member), category=value.category, isProtoMethod=value.isProtoMethod, dotEnd=value.dotEnd, memberSpan=value.memberSpan, memberCandidates=nt.emptyNodeArray[nt.MemberCandidate]()))
     case nt.Expr.Subscript:
         ret try makeNodeExpression(c, nt.Expr.Subscript(type=try cloneType(c, value.type), owner=try cloneExpression(c, value.owner), index=try cloneExpression(c, value.index), category=value.category, genericReference=value.genericReference, genericTypeArg=try cloneType(c, value.genericTypeArg)))
     case nt.Expr.Array:
@@ -263,6 +313,8 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
         ret try makeNodeExpression(c, nt.Expr.VarDefAssign(type=try cloneType(c, value.type), name=value.name, assignment=try cloneExpression(c, value.assignment), decl=value.decl, sourcePos=value.sourcePos))
     case nt.Expr.VarDefAssignDestructure:
         ret try makeNodeExpression(c, nt.Expr.VarDefAssignDestructure(type=try cloneType(c, value.type), nameValue=value.nameValue, nameError=value.nameError, call=try cloneExpression(c, value.call), valueDecl=value.valueDecl, errorDecl=value.errorDecl))
+    case nt.Expr.TypeInfo:
+        ret try makeNodeExpression(c, nt.Expr.TypeInfo(type=try cloneType(c, value.type), operand=try cloneType(c, value.operand)))
     case nt.Expr.Sizeof:
         ret try makeNodeExpression(c, nt.Expr.Sizeof(type=try cloneType(c, value.type), operand=try cloneType(c, value.operand)))
     case nt.Expr.Unary:
@@ -270,7 +322,7 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
     case nt.Expr.Move:
         ret try makeNodeExpression(c, nt.Expr.Move(type=try cloneType(c, value.type), operand=try cloneExpression(c, value.operand)))
     case nt.Expr.Binary:
-        ret try makeNodeExpression(c, nt.Expr.Binary(type=try cloneType(c, value.type), op=value.op, left=try cloneExpression(c, value.left), right=try cloneExpression(c, value.right), protoEquality=value.protoEquality, stringEquality=value.stringEquality, floatingPoint=value.floatingPoint, unsignedOperation=value.unsignedOperation))
+        ret try makeNodeExpression(c, nt.Expr.Binary(type=try cloneType(c, value.type), op=value.op, left=try cloneExpression(c, value.left), right=try cloneExpression(c, value.right), sourcePos=value.sourcePos, protoEquality=value.protoEquality, stringEquality=value.stringEquality, floatingPoint=value.floatingPoint, unsignedOperation=value.unsignedOperation))
     case nt.Expr.DirectCall:
         args := nt.emptyExpressionArray()
         typeArgs := nt.emptyTypeArray()
@@ -293,6 +345,7 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
         ret try makeNodeExpression(c, nt.Expr.TemplatedDirectCall(type=try cloneType(c, value.type), decl=value.decl, args=move args, typeArgs=move typeArgs, sourcePos=value.sourcePos, callKind=value.callKind))
     case nt.Expr.IndirectCall:
         args := nt.emptyExpressionArray()
+        argumentSpans := nt.emptySourceSpanArray()
         typeArgs := nt.emptyTypeArray()
         for i := 0 to value.args.count():
             try args.pushRight(ctx.alloc, try cloneExpression(c, value.args.get(i)))
@@ -300,9 +353,13 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
         for i := 0 to value.typeArgs.count():
             try typeArgs.pushRight(ctx.alloc, try cloneType(c, value.typeArgs.get(i)))
         ..
-        ret try makeNodeExpression(c, nt.Expr.IndirectCall(type=try cloneType(c, value.type), owner=try cloneExpression(c, value.owner), args=move args, typeArgs=move typeArgs, sourcePos=value.sourcePos, callKind=value.callKind, target=value.target))
+        for i := 0 to value.argumentSpans.count():
+            try argumentSpans.pushRight(ctx.alloc, value.argumentSpans.get(i))
+        ..
+        ret try makeNodeExpression(c, nt.Expr.IndirectCall(type=try cloneType(c, value.type), owner=try cloneExpression(c, value.owner), args=move args, argumentSpans=move argumentSpans, typeArgs=move typeArgs, sourcePos=value.sourcePos, sourceStart=value.sourceStart, sourceEnd=value.sourceEnd, callKind=value.callKind, target=value.target))
     case nt.Expr.TemplatedIndirectCall:
         args := nt.emptyExpressionArray()
+        argumentSpans := nt.emptySourceSpanArray()
         typeArgs := nt.emptyTypeArray()
         for i := 0 to value.args.count():
             try args.pushRight(ctx.alloc, try cloneExpression(c, value.args.get(i)))
@@ -310,7 +367,10 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
         for i := 0 to value.typeArgs.count():
             try typeArgs.pushRight(ctx.alloc, try cloneType(c, value.typeArgs.get(i)))
         ..
-        ret try makeNodeExpression(c, nt.Expr.TemplatedIndirectCall(type=try cloneType(c, value.type), owner=try cloneExpression(c, value.owner), args=move args, typeArgs=move typeArgs, sourcePos=value.sourcePos, callKind=value.callKind, target=value.target))
+        for i := 0 to value.argumentSpans.count():
+            try argumentSpans.pushRight(ctx.alloc, value.argumentSpans.get(i))
+        ..
+        ret try makeNodeExpression(c, nt.Expr.TemplatedIndirectCall(type=try cloneType(c, value.type), owner=try cloneExpression(c, value.owner), args=move args, argumentSpans=move argumentSpans, typeArgs=move typeArgs, sourcePos=value.sourcePos, sourceStart=value.sourceStart, sourceEnd=value.sourceEnd, callKind=value.callKind, target=value.target))
     case nt.Expr.GenericApply:
         typeArgs := nt.emptyTypeArray()
         for i := 0 to value.typeArgs.count():
@@ -318,7 +378,7 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
         ..
         ret try makeNodeExpression(c, nt.Expr.GenericApply(type=try cloneType(c, value.type), owner=try cloneExpression(c, value.owner), typeArgs=move typeArgs))
     case nt.Expr.Try:
-        ret try makeNodeExpression(c, nt.Expr.Try(type=try cloneType(c, value.type), call=try cloneExpression(c, value.call)))
+        ret try makeNodeExpression(c, nt.Expr.Try(type=try cloneType(c, value.type), call=try cloneExpression(c, value.call), sourcePos=value.sourcePos, sourceStart=value.sourceStart, sourceEnd=value.sourceEnd))
     case nt.Expr.Assign:
         ret try makeNodeExpression(c, nt.Expr.Assign(type=try cloneType(c, value.type), assignee=try cloneExpression(c, value.assignee), expr=try cloneExpression(c, value.expr), sourcePos=value.sourcePos, resolvedFieldIndex=value.resolvedFieldIndex, hasResolvedFieldIndex=value.hasResolvedFieldIndex))
     case nt.Expr.Return:
@@ -330,7 +390,7 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
 ..
 
 makeNodeExpression(c Checker*, value nt.Expr) !nt.Expr*:
-    id := try c.file.astNodes.push(value.proto[nt.Node]())
+    id := try c.file.astNodes.push(try value.proto[nt.Node]())
     node := try c.file.astNodes.get(id)
     ret try node.implBorrow[nt.Expr]()
 ..
@@ -347,7 +407,7 @@ cloneCase(c Checker*, source nt.MatchCase*) !nt.MatchCase*:
 ..
 
 makeNodeCase(c Checker*, value nt.MatchCase) !nt.MatchCase*:
-    id := try c.file.astNodes.push(value.proto[nt.Node]())
+    id := try c.file.astNodes.push(try value.proto[nt.Node]())
     node := try c.file.astNodes.get(id)
     ret try node.implBorrow[nt.MatchCase]()
 ..
@@ -412,7 +472,7 @@ cloneStatement(c Checker*, source nt.Stmt*) !nt.Stmt*:
 ..
 
 makeNodeStatement(c Checker*, value nt.Stmt) !nt.Stmt*:
-    id := try c.file.astNodes.push(value.proto[nt.Node]())
+    id := try c.file.astNodes.push(try value.proto[nt.Node]())
     node := try c.file.astNodes.get(id)
     ret try node.implBorrow[nt.Stmt]()
 ..
@@ -436,7 +496,7 @@ cloneHeader(c Checker*, source nt.Header*) !nt.Header*:
         ..
         kind = nt.HeaderKind.Templated(typeArgs=move args)
     ..
-    id := try c.file.astNodes.push(nt.Header(decl=source.decl, scope=source.scope, name=source.name, fields=move fields, kind=kind).proto[nt.Node]())
+    id := try c.file.astNodes.push(try nt.Header(decl=source.decl, scope=source.scope, name=source.name, fields=move fields, kind=kind).proto[nt.Node]())
     node := try c.file.astNodes.get(id)
     ret try node.implBorrow[nt.Header]()
 ..
@@ -467,7 +527,7 @@ primitiveTypeForName(name str) nt.PrimitiveType:
 ..
 
 makeSimpleType(c Checker*, name str) !nt.Type*:
-    nameId := try c.file.astNodes.push(nt.Name.Simple(name=name).proto[nt.Node]())
+    nameId := try c.file.astNodes.push(try nt.Name.Simple(name=name).proto[nt.Node]())
     nameNode := try c.file.astNodes.get(nameId)
     namePtr := try nameNode.implBorrow[nt.Name]()
     ret try makeNodeType(c, nt.Type.Named(name=namePtr, decl=none, primitive=primitiveTypeForName(name)))
@@ -592,6 +652,10 @@ typeShape(type nt.Type*) !str:
         ret "void"
     case nt.Type.CompilerKnown:
         ret value.name
+    case nt.Type.IntAny:
+        ret "intAny"
+    case nt.Type.FloatAny:
+        ret "floatAny"
     ..
     ret "unknown"
 ..
@@ -658,7 +722,7 @@ resolveName(c Checker*, name str, scope dclr.Scope*) !dclr.Decl*:
                     ret moduleDeclaration
                 ..
             ..
-            if isBuiltinType(name) && c.coreModule != none:
+            if (isBuiltinType(name) || name == "TypeInfo" || name == "FieldInfo") && c.coreModule != none:
                 coreDeclaration, coreErr := c.coreModule.getDeclFromName(name)
                 if coreErr.ok():
                     ret coreDeclaration
@@ -670,7 +734,7 @@ resolveName(c Checker*, name str, scope dclr.Scope*) !dclr.Decl*:
     ..
     declaration, lookupErr := c.module.getDeclFromName(name)
     if lookupErr.nok():
-        if isBuiltinType(name) && c.coreModule != none:
+        if (isBuiltinType(name) || name == "TypeInfo" || name == "FieldInfo") && c.coreModule != none:
             coreDeclaration, coreErr := c.coreModule.getDeclFromName(name)
             if coreErr.ok():
                 ret coreDeclaration
@@ -728,6 +792,10 @@ checkVisibleInModule(c Checker*, declaration dclr.Decl*, accessingModule dclr.Mo
                 match ownerDecl.kind as owner:
                 case dclr.DeclKind.Struct:
                     ret
+                case dclr.DeclKind.Union:
+                    ret
+                case dclr.DeclKind.Enum:
+                    ret
                 case dclr.DeclKind.Proto:
                     ret
                 else:
@@ -783,7 +851,13 @@ resolveCompositeName(c Checker*, name nt.Name.Composite*, scope dclr.Scope*) !dc
         if module != none:
             resolvedDeclaration, declarationErr := module.getDeclFromName(part)
             if declarationErr.nok():
-                throw "imported declaration is not registered"
+                reexported := try publicImportedModule(module, part)
+                if reexported == none:
+                    throw "imported declaration is not registered"
+                ..
+                parent = none
+                module = reexported
+                continue
             ..
             parent = resolvedDeclaration
             accessingModule := c.module
@@ -869,18 +943,6 @@ expressionIsDottedName(expression nt.Expr*) bool:
     ..
 ..
 
-expressionIsCompositeDottedName(expression nt.Expr*) bool:
-    if expression == none:
-        ret false
-    ..
-    match expression as value:
-    case nt.Expr.MemberAccess:
-        ret expressionIsDottedName(value.owner)
-    else:
-        ret false
-    ..
-..
-
 expressionFirstName(expression nt.Expr*) str:
     if expression == none:
         ret ""
@@ -921,7 +983,7 @@ expressionLooksLikeType(c Checker*, expression nt.Expr*, scope dclr.Scope*) !boo
                 ret false
             ..
         ..
-        id := try c.file.astNodes.push(nt.Name.Composite(names=move names).proto[nt.Node]())
+        id := try c.file.astNodes.push(try nt.Name.Composite(names=move names).proto[nt.Node]())
         node := try c.file.astNodes.get(id)
         composite := try node.implBorrow[nt.Name]()
         match composite as compositeName:
@@ -945,7 +1007,7 @@ expressionAsType(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
     case nt.Expr.MemberAccess:
         names := nt.emptyStringArray()
         try appendExpressionNameParts(expression, addrof names)
-        id := try c.file.astNodes.push(nt.Name.Composite(names=move names).proto[nt.Node]())
+        id := try c.file.astNodes.push(try nt.Name.Composite(names=move names).proto[nt.Node]())
         node := try c.file.astNodes.get(id)
         name := try node.implBorrow[nt.Name]()
         ret try makeNodeType(c, nt.Type.Named(name=name, decl=none, primitive=nt.PrimitiveType.Unresolved))
@@ -1098,6 +1160,10 @@ checkType(c Checker*, type nt.Type*, scope dclr.Scope*, allowThrow bool) !void:
         try checkType(c, value.returnType, scope, true)
     case nt.Type.CompilerKnown:
         try resolveCompilerKnownTypes(c, type, 0)
+    case nt.Type.IntAny:
+        throw "intAny is an internal compile-time type and cannot appear in a type declaration"
+    case nt.Type.FloatAny:
+        throw "floatAny is an internal compile-time type and cannot appear in a type declaration"
     case nt.Type.Void:
         ret
     ..
@@ -1360,6 +1426,20 @@ sameType(a nt.Type*, b nt.Type*, depth u64) !bool:
         else:
             ret false
         ..
+    case nt.Type.IntAny:
+        match right as r:
+        case nt.Type.IntAny:
+            ret true
+        else:
+            ret false
+        ..
+    case nt.Type.FloatAny:
+        match right as r:
+        case nt.Type.FloatAny:
+            ret true
+        else:
+            ret false
+        ..
     case nt.Type.Void:
         match right as r:
         case nt.Type.Void:
@@ -1475,6 +1555,14 @@ numericInfo(type nt.Type*, depth u64) NumericInfo:
     match type as value:
     case nt.Type.CompilerKnown:
         ret NumericInfo(width=0, integer=false, floating=false, unsigned=false)
+    case nt.Type.IntAny:
+        ret NumericInfo(width=0, integer=true, floating=false, unsigned=false)
+    case nt.Type.FloatAny:
+        ret NumericInfo(width=0, integer=false, floating=true, unsigned=false)
+    case nt.Type.Owned:
+        # Ownership affects lifetime checking, not the value's numeric
+        # representation or the context available to an unsuffixed literal.
+        ret numericInfo(value.ofType, depth + 1)
     case nt.Type.Named:
         if value.decl != none:
             match value.decl.kind as declaration:
@@ -1499,6 +1587,223 @@ numericInfo(type nt.Type*, depth u64) NumericInfo:
     ..
 ..
 
+isAnyIntegerType(type nt.Type*) bool:
+    if type == none:
+        ret false
+    ..
+    match type as value:
+    case nt.Type.IntAny:
+        ret true
+    else:
+        ret false
+    ..
+..
+
+isAnyFloatType(type nt.Type*) bool:
+    if type == none:
+        ret false
+    ..
+    match type as value:
+    case nt.Type.FloatAny:
+        ret true
+    else:
+        ret false
+    ..
+..
+
+setNumericExpressionFailurePosition(c Checker*, expression nt.Expr*, depth u64) !bool:
+    if expression == none || depth > 64:
+        ret false
+    ..
+    match expression as value:
+    case nt.Expr.Literal:
+        literal := nt.loadLiteralNode(value.literal)
+        match literal as number:
+        case nt.Literal.Number:
+            c.failurePos = value.sourcePos
+            c.hasFailurePos = true
+            c.failureSourceStart = value.sourceStart
+            c.failureSourceEnd = value.sourceEnd
+            c.hasFailureSourceSpan = value.sourceEnd > value.sourceStart
+            ret true
+        case nt.Literal.HexNumber:
+            c.failurePos = value.sourcePos
+            c.hasFailurePos = true
+            c.failureSourceStart = value.sourceStart
+            c.failureSourceEnd = value.sourceEnd
+            c.hasFailureSourceSpan = value.sourceEnd > value.sourceStart
+            ret true
+        else:
+            ret false
+        ..
+    case nt.Expr.Unary:
+        ret try setNumericExpressionFailurePosition(c, value.operand, depth + 1)
+    case nt.Expr.Move:
+        ret try setNumericExpressionFailurePosition(c, value.operand, depth + 1)
+    case nt.Expr.Binary:
+        if try setNumericExpressionFailurePosition(c, value.left, depth + 1):
+            ret true
+        ..
+        ret try setNumericExpressionFailurePosition(c, value.right, depth + 1)
+    case nt.Expr.Assign:
+        ret try setNumericExpressionFailurePosition(c, value.expr, depth + 1)
+    case nt.Expr.VarDefAssign:
+        ret try setNumericExpressionFailurePosition(c, value.assignment, depth + 1)
+    else:
+        ret false
+    ..
+..
+
+numberLiteralIsFloat(value str) bool:
+    if value.countBytes() > 3 && strgs.byteAt(value, 0) == 117 && strgs.byteAt(value, 1) == 48 && (strgs.byteAt(value, 2) == 120 || strgs.byteAt(value, 2) == 88):
+        ret false
+    ..
+    for i := 0 to value.countBytes():
+        character := strgs.byteAt(value, i)
+        if character == 46 || character == 101 || character == 69:
+            ret true
+        ..
+    ..
+    ret false
+..
+
+compareDecimalStrings(left str, right str) i64:
+    leftStart u64 = 0
+    rightStart u64 = 0
+    loop leftStart < left.countBytes() && strgs.byteAt(left, leftStart) == 48:
+        leftStart = leftStart + 1
+    ..
+    loop rightStart < right.countBytes() && strgs.byteAt(right, rightStart) == 48:
+        rightStart = rightStart + 1
+    ..
+    leftLength := left.countBytes() - leftStart
+    rightLength := right.countBytes() - rightStart
+    if leftLength < rightLength:
+        ret -1
+    elif leftLength > rightLength:
+        ret 1
+    ..
+    for i := 0 to leftLength:
+        leftDigit := strgs.byteAt(left, leftStart + i)
+        rightDigit := strgs.byteAt(right, rightStart + i)
+        if leftDigit < rightDigit:
+            ret -1
+        elif leftDigit > rightDigit:
+            ret 1
+        ..
+    ..
+    ret 0
+..
+
+integerConstantFitsType(expected nt.Type*, value str) !bool:
+    info := numericInfo(expected, 0)
+    if not info.integer || info.width == 0:
+        ret false
+    ..
+    if value.countBytes() == 0:
+        ret false
+    ..
+    negative := strgs.byteAt(value, 0) == 45
+    if negative && info.unsigned:
+        ret false
+    ..
+    start u64 = 0
+    if negative:
+        start = 1
+    ..
+    if start >= value.countBytes():
+        ret false
+    ..
+    limit str
+    if info.width == 8:
+        if info.unsigned:
+            limit = "255"
+        elif negative:
+            limit = "128"
+        else:
+            limit = "127"
+        ..
+    elif info.width == 16:
+        if info.unsigned:
+            limit = "65535"
+        elif negative:
+            limit = "32768"
+        else:
+            limit = "32767"
+        ..
+    elif info.width == 32:
+        if info.unsigned:
+            limit = "4294967295"
+        elif negative:
+            limit = "2147483648"
+        else:
+            limit = "2147483647"
+        ..
+    elif info.width == 64:
+        if info.unsigned:
+            limit = "18446744073709551615"
+        elif negative:
+            limit = "9223372036854775808"
+        else:
+            limit = "9223372036854775807"
+        ..
+    else:
+        if info.unsigned:
+            limit = "340282366920938463463374607431768211455"
+        elif negative:
+            limit = "170141183460469231731687303715884105728"
+        else:
+            limit = "170141183460469231731687303715884105727"
+        ..
+    ..
+    magnitude := try strgs.substring(value, start, value.countBytes())
+    defer magnitude.free()
+    ret compareDecimalStrings(magnitude, limit) <= 0
+..
+
+integerHexConstantFitsType(expected nt.Type*, value str) bool:
+    info := numericInfo(expected, 0)
+    if not info.integer || info.width == 0:
+        ret false
+    ..
+    start u64 = 0
+    if value.countBytes() >= 3 && strgs.byteAt(value, 0) == 117 && strgs.byteAt(value, 1) == 48 && (strgs.byteAt(value, 2) == 120 || strgs.byteAt(value, 2) == 88):
+        start = 3
+    elif value.countBytes() >= 2 && strgs.byteAt(value, 0) == 48 && (strgs.byteAt(value, 1) == 120 || strgs.byteAt(value, 1) == 88):
+        start = 2
+    ..
+    if start >= value.countBytes():
+        ret false
+    ..
+    limit str
+    if info.width == 8:
+        if info.unsigned: limit = "ff" else: limit = "7f" ..
+    elif info.width == 16:
+        if info.unsigned: limit = "ffff" else: limit = "7fff" ..
+    elif info.width == 32:
+        if info.unsigned: limit = "ffffffff" else: limit = "7fffffff" ..
+    elif info.width == 64:
+        if info.unsigned: limit = "ffffffffffffffff" else: limit = "7fffffffffffffff" ..
+    else:
+        if info.unsigned:
+            limit = "ffffffffffffffffffffffffffffffff"
+        else:
+            limit = "7fffffffffffffffffffffffffffffff"
+        ..
+    ..
+    length := value.countBytes() - start
+    if length < limit.countBytes(): ret true ..
+    if length > limit.countBytes(): ret false ..
+    for i := 0 to length:
+        digit := strgs.byteAt(value, start + i)
+        bound := strgs.byteAt(limit, i)
+        if digit >= 65 && digit <= 70: digit = digit + 32 ..
+        if digit < bound: ret true ..
+        if digit > bound: ret false ..
+    ..
+    ret true
+..
+
 pub isIntegerType(type nt.Type*) bool:
     ret numericInfo(type, 0).integer
 ..
@@ -1512,11 +1817,39 @@ pub isUnsignedType(type nt.Type*) bool:
 ..
 
 isNumericType(type nt.Type*) bool:
-    ret numericInfo(type, 0).width != 0
+    info := numericInfo(type, 0)
+    ret info.width != 0 || info.integer || info.floating
+..
+
+isImplicitNumericConversion(expected nt.Type*, actual nt.Type*) bool:
+    expectedInfo := numericInfo(expected, 0)
+    actualInfo := numericInfo(actual, 0)
+    if expectedInfo.width == 0 || actualInfo.width == 0:
+        ret false
+    ..
+    if actualInfo.integer && expectedInfo.integer:
+        if actualInfo.unsigned:
+            if expectedInfo.unsigned:
+                ret expectedInfo.width >= actualInfo.width
+            ..
+            # An unsigned N-bit value needs at least N+1 signed bits.
+            ret expectedInfo.width > actualInfo.width
+        ..
+        # A signed value cannot be represented by an unsigned target.
+        if expectedInfo.unsigned:
+            ret false
+        ..
+        ret expectedInfo.width >= actualInfo.width
+    ..
+    if actualInfo.floating && expectedInfo.floating:
+        ret expectedInfo.width >= actualInfo.width
+    ..
+    # Integer/floating format changes require an explicit cast.
+    ret false
 ..
 
 applyNumericContext(c Checker*, expression nt.Expr*, expected nt.Type*, actual nt.Type*) !nt.Type*:
-    if not isNumericType(expected) || expression == none:
+    if expression == none:
         ret actual
     ..
     match expression as value:
@@ -1524,8 +1857,32 @@ applyNumericContext(c Checker*, expression nt.Expr*, expected nt.Type*, actual n
         literal := nt.loadLiteralNode(value.literal)
         match literal as number:
         case nt.Literal.Number:
-            value.type = expected
-            ret expected
+            if isAnyFloatType(actual):
+                if not isFloatType(expected):
+                    ret actual
+                ..
+                value.type = expected
+                ret expected
+            ..
+            if isAnyIntegerType(actual) && isNumericType(expected):
+                if isIntegerType(expected) && not (try integerConstantFitsType(expected, number.value)):
+                    _ := try setNumericExpressionFailurePosition(c, expression, 0)
+                    throw "integer constant is outside the range of the expected type"
+                ..
+                value.type = expected
+                ret expected
+            ..
+            ret actual
+        case nt.Literal.HexNumber:
+            if isAnyIntegerType(actual) && isIntegerType(expected):
+                if not integerHexConstantFitsType(expected, number.value):
+                    _ := try setNumericExpressionFailurePosition(c, expression, 0)
+                    throw "integer constant is outside the range of the expected type"
+                ..
+                value.type = expected
+                ret expected
+            ..
+            ret actual
         else:
             ret actual
         ..
@@ -1541,6 +1898,20 @@ numericWidth(type nt.Type*) u64:
 numericPromotion(c Checker*, left nt.Type*, right nt.Type*) !nt.Type*:
     leftInfo := numericInfo(left, 0)
     rightInfo := numericInfo(right, 0)
+    if isAnyFloatType(left) || isAnyFloatType(right):
+        if (isAnyIntegerType(left) || isAnyFloatType(left)) && (isAnyIntegerType(right) || isAnyFloatType(right)):
+            ret try makeNodeType(c, nt.Type.FloatAny())
+        ..
+    ..
+    if isAnyIntegerType(left) && isAnyIntegerType(right):
+        ret try makeNodeType(c, nt.Type.IntAny())
+    ..
+    if isAnyIntegerType(left) && rightInfo.integer:
+        ret right
+    ..
+    if isAnyIntegerType(right) && leftInfo.integer:
+        ret left
+    ..
     if leftInfo.floating || rightInfo.floating:
         width := leftInfo.width
         if rightInfo.width > width:
@@ -1688,7 +2059,7 @@ isCompatible(c Checker*, expected nt.Type*, actual nt.Type*) !bool:
     else:
         
     ..
-    if isNumericType(expectedValueType) && isNumericType(actualValueType):
+    if isImplicitNumericConversion(expectedValueType, actualValueType):
         ret true
     ..
     if simpleTypeNameIs(expectedValueType, "ptr") && (isPointerType(actualValueType) || isFunctionType(actualValueType)):
@@ -1720,6 +2091,9 @@ typeDeclaration(c Checker*, type nt.Type*) !dclr.Decl*:
     match type as value:
     case nt.Type.Named:
         if value.decl == none:
+            if isBuiltinType(simpleTypeName(type)):
+                ret try coreTypeDeclaration(c, simpleTypeName(type))
+            ..
             throw "type name has not been linked"
         ..
         ret value.decl
@@ -1734,9 +2108,13 @@ typeDeclaration(c Checker*, type nt.Type*) !dclr.Decl*:
     case nt.Type.Throwing:
         ret try typeDeclaration(c, value.ofType)
     else:
-        throw "type has no declaration"
+        shape := try typeShape(type)
+        defer shape.free()
+        throw try strgs.concat("type has no declaration: ", shape)
     ..
-    throw "type has no declaration"
+    shape := try typeShape(type)
+    defer shape.free()
+    throw try strgs.concat("type has no declaration: ", shape)
 ..
 
 enumVariantMessage(name str, prefix str, suffix str) !$str:
@@ -1752,6 +2130,21 @@ isContextualExpression(expression nt.Expr*) bool:
     match expression as value:
     case nt.Expr.Zero:
         ret true
+    case nt.Expr.Literal:
+        match value.literal as literal:
+        case nt.Literal.Number:
+            ret true
+        case nt.Literal.HexNumber:
+            ret true
+        else:
+            ret false
+        ..
+    case nt.Expr.Unary:
+        ret value.op == tkt.KwType.MINUS && isContextualExpression(value.operand)
+    case nt.Expr.Binary:
+        arithmetic := value.op == tkt.KwType.PLUS || value.op == tkt.KwType.MINUS || value.op == tkt.KwType.ASTERIX || value.op == tkt.KwType.SLASH || value.op == tkt.KwType.PERCENT
+        bitwise := value.op == tkt.KwType.AMPERSAND || value.op == tkt.KwType.CARET || value.op == tkt.KwType.PIPE
+        ret (arithmetic || bitwise) && isContextualExpression(value.left) && isContextualExpression(value.right)
     case nt.Expr.EnumVariant:
         ret true
     case nt.Expr.InferredStructConstructor:
@@ -1763,6 +2156,36 @@ isContextualExpression(expression nt.Expr*) bool:
 
 checkExpressionWithExpectedType(c Checker*, expression nt.Expr*, expectedType nt.Type*, scope dclr.Scope*) !nt.Type*:
     match expression as value:
+    case nt.Expr.Unary:
+        if value.op == tkt.KwType.MINUS && isNumericType(expectedType):
+            expectedType = try substituteType(c, expectedType)
+            operandType := try checkExpressionWithExpectedType(c, value.operand, expectedType, scope)
+            if not isNumericType(operandType):
+                throw "unary minus requires a numeric operand"
+            ..
+            value.type = operandType
+            ret value.type
+        ..
+        ret try checkExpression(c, expression, scope)
+    case nt.Expr.Binary:
+        arithmetic := value.op == tkt.KwType.PLUS || value.op == tkt.KwType.MINUS || value.op == tkt.KwType.ASTERIX || value.op == tkt.KwType.SLASH || value.op == tkt.KwType.PERCENT
+        bitwise := value.op == tkt.KwType.AMPERSAND || value.op == tkt.KwType.CARET || value.op == tkt.KwType.PIPE
+        if (arithmetic && isNumericType(expectedType)) || (bitwise && isIntegerType(expectedType)):
+            expectedType = try substituteType(c, expectedType)
+            leftType := try checkExpressionWithExpectedType(c, value.left, expectedType, scope)
+            rightType := try checkExpressionWithExpectedType(c, value.right, expectedType, scope)
+            if not isNumericType(leftType) || not isNumericType(rightType):
+                throw "arithmetic operators require numeric operands"
+            ..
+            if bitwise && (not isIntegerType(leftType) || not isIntegerType(rightType)):
+                throw "bitwise operators require integer operands"
+            ..
+            value.type = try numericPromotion(c, leftType, rightType)
+            value.floatingPoint = isFloatType(value.type)
+            value.unsignedOperation = isUnsignedType(value.type)
+            ret value.type
+        ..
+        ret try checkExpression(c, expression, scope)
     case nt.Expr.Zero:
         if expectedType == none:
             c.failurePos = value.sourcePos
@@ -1881,7 +2304,8 @@ checkExpressionWithExpectedType(c Checker*, expression nt.Expr*, expectedType nt
         value.type = expectedType
         ret value.type
     else:
-        ret try checkExpression(c, expression, scope)
+        actualType := try checkExpression(c, expression, scope)
+        ret try applyNumericContext(c, expression, expectedType, actualType)
     ..
     throw "expression could not be checked against its expected type"
 ..
@@ -2028,6 +2452,9 @@ bindTypePattern(c Checker*, pattern nt.Type*, actual nt.Type*, depth u64) !void:
     if pattern == none || actual == none:
         ret
     ..
+    if isAnyIntegerType(actual) || isAnyFloatType(actual):
+        throw "an untyped numeric constant cannot infer a generic type parameter"
+    ..
     if depth > 64:
         throw "generic type inference is recursively nested too deeply"
     ..
@@ -2173,7 +2600,7 @@ enqueueSpecialization(c Checker*, template dclr.Decl*, typeArgs nt.NodeArray[nt.
     else:
         parameters = parameters
     ..
-    nodeId := try provider.astNodes.push(nt.Specialization(
+    nodeId := try provider.astNodes.push(try nt.Specialization(
         template=template,
         typeArgs=typeArgs,
         typeParams=parameters,
@@ -2285,22 +2712,29 @@ containsUnboundTypeParameter(c Checker*, type nt.Type*, depth u64) !bool:
     ..
 ..
 
-resolveImportedMember(c Checker*, aliasName str, memberName str, scope dclr.Scope*) !dclr.Decl*:
-    file := try fileForScope(c, scope)
-    importPath, importErr := file.importAlias.get(aliasName)
-    if importErr.nok():
-        throw "import alias is not registered"
+publicImportedModule(module dclr.Module*, aliasName str) !dclr.Module*:
+    file := try gl.files.get(module.path)
+    for i := 0 to file.publicImportAliases.count():
+        if strgs.compare(try file.publicImportAliases.get(i), aliasName):
+            ret try dclr.getModuleFromPath(try file.importAlias.get(aliasName))
+        ..
     ..
-    importedModule, moduleErr := dclr.getModuleFromPath(importPath)
-    if moduleErr.nok():
-        throw "imported module is not registered"
-    ..
+    ret none
+..
+
+resolveImportedMember(c Checker*, importedModule dclr.Module*, memberName str, scope dclr.Scope*) !dclr.Decl*:
     declaration, declarationErr := importedModule.getDeclFromName(memberName)
     if declarationErr.nok():
         if importedModule.decls.count() == 0:
             throw "imported module has no parsed declarations"
         ..
-        throw "imported module is missing the requested declaration"
+        moduleName := try strgs.concat("imported module '", importedModule.path)
+        defer moduleName.free()
+        memberMessage := try strgs.concat(moduleName, "' has no declaration named '")
+        defer memberMessage.free()
+        declarationMessage := try strgs.concat(memberMessage, memberName)
+        defer declarationMessage.free()
+        throw try strgs.concat(declarationMessage, "'")
     ..
     accessingModule := c.module
     if scope != none:
@@ -2372,11 +2806,23 @@ resolveTypeMember(c Checker*, owner dclr.Decl*, ownerType nt.Type*, name str) !d
         try checkVisible(c, methodDecl)
         ret methodDecl
     case dclr.DeclKind.Union:
-        ret try owner.access(name)
+        member, memberErr := owner.access(name)
+        if memberErr.ok():
+            ret member
+        ..
+        ret try resolveQualifiedTypeMethod(c, owner, ownerType, name)
     case dclr.DeclKind.UnionVariant:
-        ret try owner.access(name)
+        member, memberErr := owner.access(name)
+        if memberErr.ok():
+            ret member
+        ..
+        ret try resolveQualifiedTypeMethod(c, owner, ownerType, name)
     case dclr.DeclKind.Enum:
-        ret try owner.access(name)
+        member, memberErr := owner.access(name)
+        if memberErr.ok():
+            ret member
+        ..
+        ret try resolveQualifiedTypeMethod(c, owner, ownerType, name)
     case dclr.DeclKind.Proto:
         declaration, lookupErr := owner.access(name)
         if lookupErr.ok():
@@ -2400,6 +2846,20 @@ resolveTypeMember(c Checker*, owner dclr.Decl*, ownerType nt.Type*, name str) !d
     else:
         throw "type has no accessible members"
     ..
+..
+
+resolveQualifiedTypeMethod(c Checker*, owner dclr.Decl*, ownerType nt.Type*, name str) !dclr.Decl*:
+    baseName := try typeBaseName(ownerType)
+    qualified := try strgs.concat(baseName, ".")
+    defer qualified.free()
+    methodName := try strgs.concat(qualified, name)
+    defer methodName.free()
+    methodDecl, methodErr := owner.module.getDeclFromName(methodName)
+    if methodErr.nok():
+        throw "method declaration was not found"
+    ..
+    try checkVisible(c, methodDecl)
+    ret methodDecl
 ..
 
 resolveBuiltinTypeMember(c Checker*, ownerType nt.Type*, name str) !dclr.Decl*:
@@ -2438,6 +2898,224 @@ isNamespaceDeclaration(declaration dclr.Decl*) bool:
     else:
         ret false
     ..
+..
+
+union MemberReceiver(
+    ImportedModule(module dclr.Module*)
+    Namespace(declaration dclr.Decl*)
+    DeclaredType(declaration dclr.Decl*)
+    BuiltinType
+)
+
+ResolvedMemberReceiver(
+    receiver MemberReceiver
+    ownerType nt.Type*
+)
+
+memberAliasIsShadowed(c Checker*, scope dclr.Scope*, name str) bool:
+    if scope != none:
+        _, lookupError := scope.getDeclFromName(name)
+        ret lookupError.ok()
+    ..
+    if c.module != none:
+        _, lookupError := c.module.getDeclFromName(name)
+        ret lookupError.ok()
+    ..
+    ret false
+..
+
+ImportedMemberPath(module dclr.Module*, namespace dclr.Decl*)
+
+resolveImportedMemberPath(c Checker*, expression nt.Expr*, scope dclr.Scope*) !ImportedMemberPath:
+    match expression as value:
+    case nt.Expr.Named:
+        if (try isImportedAlias(c, value.name, scope)) && not memberAliasIsShadowed(c, scope, value.name):
+            file := try fileForScope(c, scope)
+            module := try dclr.getModuleFromPath(try file.importAlias.get(value.name))
+            ret ImportedMemberPath(module=module, namespace=none)
+        ..
+    case nt.Expr.MemberAccess:
+        parent := try resolveImportedMemberPath(c, value.owner, scope)
+        if parent.module == none && parent.namespace == none:
+            ret parent
+        ..
+        match value.member as member:
+        case nt.Expr.Named:
+            declaration dclr.Decl* = none
+            if parent.module != none:
+                found, lookupError := resolveImportedMember(c, parent.module, member.name, scope)
+                if lookupError.nok():
+                    module := try publicImportedModule(parent.module, member.name)
+                    ret ImportedMemberPath(module=module, namespace=none)
+                ..
+                declaration = found
+            else:
+                found, lookupError := parent.namespace.access(member.name)
+                if lookupError.nok():
+                    ret ImportedMemberPath(module=none, namespace=none)
+                ..
+                declaration = found
+            ..
+            if isNamespaceDeclaration(declaration):
+                ret ImportedMemberPath(module=none, namespace=declaration)
+            ..
+        else:
+        ..
+    else:
+    ..
+    ret ImportedMemberPath(module=none, namespace=none)
+..
+
+resolveMemberReceiver(c Checker*, expression nt.Expr*, scope dclr.Scope*) !ResolvedMemberReceiver:
+    imported := try resolveImportedMemberPath(c, expression, scope)
+    if imported.module != none:
+        ret ResolvedMemberReceiver(receiver=MemberReceiver.ImportedModule(module=imported.module), ownerType=none)
+    ..
+    if imported.namespace != none:
+        ret ResolvedMemberReceiver(receiver=MemberReceiver.Namespace(declaration=imported.namespace), ownerType=none)
+    ..
+
+    ownerType := try checkExpression(c, expression, scope)
+    declaration, lookupError := typeDeclaration(c, ownerType)
+    if lookupError.ok():
+        ret ResolvedMemberReceiver(receiver=MemberReceiver.DeclaredType(declaration=declaration), ownerType=ownerType)
+    ..
+    if isBuiltinType(try typeBaseName(ownerType)):
+        ret ResolvedMemberReceiver(receiver=MemberReceiver.BuiltinType(), ownerType=ownerType)
+    ..
+    throw lookupError
+..
+
+lookupMember(c Checker*, receiver MemberReceiver, ownerType nt.Type*, name str, scope dclr.Scope*) !dclr.Decl*:
+    match receiver as value:
+    case MemberReceiver.ImportedModule:
+        ret try resolveImportedMember(c, value.module, name, scope)
+    case MemberReceiver.Namespace:
+        ret try value.declaration.access(name)
+    case MemberReceiver.DeclaredType:
+        ret try resolveTypeMember(c, value.declaration, ownerType, name)
+    case MemberReceiver.BuiltinType:
+        ret try resolveBuiltinTypeMember(c, ownerType, name)
+    ..
+    throw "unrecognized member receiver"
+..
+
+appendMemberDeclarationNames(names nt.NodeArray[str]*, declarations dclr.DeclArray) !void:
+    for i := 0 to declarations.count():
+        try names.pushRight(ctx.alloc, dclr.declarationName(try declarations.get(i)))
+    ..
+..
+
+appendModuleMemberNames(names nt.NodeArray[str]*, module dclr.Module*, qualifier str) !void:
+    if module == none:
+        ret
+    ..
+    module.declsLock.readLock()
+    defer module.declsLock.readUnlock()
+    for i := 0 to module.decls.count():
+        declaration := try module.decls.get(i)
+        if declaration.owner.scope != 0:
+            continue
+        ..
+        name := dclr.declarationName(declaration)
+        if qualifier != "":
+            index, prefixError := strgs.find(name, qualifier)
+            if prefixError.nok() || index != 0:
+                continue
+            ..
+            name = try strgs.view(name, qualifier.countBytes(), name.countBytes())
+        ..
+        try names.pushRight(ctx.alloc, name)
+    ..
+..
+
+appendDeclaredMemberNames(c Checker*, names nt.NodeArray[str]*, declaration dclr.Decl*, ownerType nt.Type*, depth u64) !void:
+    if depth >= 64:
+        throw "member type alias is recursive"
+    ..
+    match declaration.kind as kind:
+    case dclr.DeclKind.Module:
+        try appendModuleMemberNames(names, kind.moduleRef, "")
+        ret
+    case dclr.DeclKind.Struct:
+        try appendMemberDeclarationNames(names, kind.fields)
+    case dclr.DeclKind.Union:
+        try appendMemberDeclarationNames(names, kind.variants)
+    case dclr.DeclKind.Enum:
+        try appendMemberDeclarationNames(names, kind.variants)
+    case dclr.DeclKind.UnionVariant:
+        try appendMemberDeclarationNames(names, kind.fields)
+    case dclr.DeclKind.Proto:
+        try appendMemberDeclarationNames(names, kind.methods)
+    case dclr.DeclKind.Alias:
+        aliasType := try typeOfDecl(c, declaration, none)
+        try appendDeclaredMemberNames(c, names, try typeDeclaration(c, aliasType), aliasType, depth + 1)
+        ret
+    else:
+        ret
+    ..
+    if ownerType != none:
+        qualifier := try strgs.concat(try typeBaseName(ownerType), ".")
+        defer qualifier.free()
+        try appendModuleMemberNames(names, declaration.module, qualifier)
+    ..
+..
+
+collectMemberCandidates(c Checker*, receiver ResolvedMemberReceiver, scope dclr.Scope*) !nt.NodeArray[nt.MemberCandidate]:
+    names := nt.emptyNodeArray[str]()
+    defer:
+        if names.data != none: ctx.alloc.free(names.data) ..
+    ..
+    match receiver.receiver as value:
+    case MemberReceiver.ImportedModule:
+        try appendModuleMemberNames(addrof names, value.module, "")
+        provider := try gl.files.get(value.module.path)
+        for i := 0 to provider.publicImportAliases.count():
+            try names.pushRight(ctx.alloc, try provider.publicImportAliases.get(i))
+        ..
+    case MemberReceiver.Namespace:
+        try appendDeclaredMemberNames(c, addrof names, value.declaration, none, 0)
+    case MemberReceiver.DeclaredType:
+        try appendDeclaredMemberNames(c, addrof names, value.declaration, receiver.ownerType, 0)
+    case MemberReceiver.BuiltinType:
+        qualifier := try strgs.concat(try typeBaseName(receiver.ownerType), ".")
+        defer qualifier.free()
+        try appendModuleMemberNames(addrof names, c.module, qualifier)
+        if c.coreModule != c.module:
+            try appendModuleMemberNames(addrof names, c.coreModule, qualifier)
+        ..
+    ..
+
+    candidates := nt.emptyNodeArray[nt.MemberCandidate]()
+    onerror:
+        if candidates.data != none: ctx.alloc.free(candidates.data) ..
+    ..
+    seen := try hm.new[bool](16, none)
+    defer seen.free()
+    for i := 0 to names.count():
+        name := try names.get(i)
+        if name == "" || name == "?" || seen.contains(name):
+            continue
+        ..
+        dot, dotError := strgs.find(name, ".")
+        if dotError.ok() || (name.countBytes() >= 2 && strgs.compare(try strgs.view(name, 0, 2), "__")):
+            continue
+        ..
+        declaration, lookupError := lookupMember(c, receiver.receiver, receiver.ownerType, name, scope)
+        if lookupError.nok():
+            match receiver.receiver as imported:
+            case MemberReceiver.ImportedModule:
+                if (try publicImportedModule(imported.module, name)) == none:
+                    continue
+                ..
+            else:
+                continue
+            ..
+        ..
+        try seen.setBorrowed(name, true)
+        try candidates.pushRight(ctx.alloc, nt.MemberCandidate(name=name, declaration=declaration))
+    ..
+    ret candidates
 ..
 
 declarationValueType(c Checker*, declaration dclr.Decl*, scope dclr.Scope*) !nt.Type*:
@@ -2492,9 +3170,13 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
     case nt.Expr.Literal:
         match value.literal as literal:
         case nt.Literal.Number:
-            value.type = try makeSimpleType(c, "i64")
+            if numberLiteralIsFloat(literal.value):
+                value.type = try makeNodeType(c, nt.Type.FloatAny())
+            else:
+                value.type = try makeNodeType(c, nt.Type.IntAny())
+            ..
         case nt.Literal.HexNumber:
-            value.type = try makeSimpleType(c, "u64")
+            value.type = try makeNodeType(c, nt.Type.IntAny())
         case nt.Literal.String:
             value.type = try makeSimpleType(c, "str")
         case nt.Literal.Boolean:
@@ -2533,46 +3215,25 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
     case nt.Expr.InferredStructConstructor:
         throw "inferred struct constructor requires an expected struct type"
     case nt.Expr.MemberAccess:
+        receiver := try resolveMemberReceiver(c, value.owner, scope)
+        if c.file.collectDiagnostics && value.memberSpan.sourceStart != 0:
+            candidates := try collectMemberCandidates(c, receiver, scope)
+            if value.memberCandidates.data != none:
+                ctx.alloc.free(value.memberCandidates.data)
+            ..
+            value.memberCandidates = move candidates
+        ..
         memberName str = ""
         match value.member as member:
         case nt.Expr.Named:
             memberName = member.name
+        case nt.Expr.Empty:
+            throw "expected member name after '.'"
         else:
             throw "member access requires a name"
         ..
-        declaration dclr.Decl* = none
-        match value.owner as owner:
-        case nt.Expr.Named:
-            if try isImportedAlias(c, owner.name, scope):
-                declaration = try resolveImportedMember(c, owner.name, memberName, scope)
-            ..
-        else:
-            declaration = none
-        ..
-        if declaration == none && expressionIsCompositeDottedName(value.owner):
-            firstOwnerName := expressionFirstName(value.owner)
-            if try isImportedAlias(c, firstOwnerName, scope):
-                ownerNames := nt.emptyStringArray()
-                try appendExpressionNameParts(value.owner, addrof ownerNames)
-                ownerName := nt.Name.Composite(names=move ownerNames)
-                ownerDeclaration := try resolveNamedDecl(c, addrof ownerName, scope)
-                if isNamespaceDeclaration(ownerDeclaration):
-                    declaration = try ownerDeclaration.access(memberName)
-                ..
-            ..
-        ..
-        ownerType nt.Type* = none
-        if declaration == none:
-            ownerType = try checkExpression(c, value.owner, scope)
-            ownerDecl, ownerErr := typeDeclaration(c, ownerType)
-            if ownerErr.ok():
-                declaration = try resolveTypeMember(c, ownerDecl, ownerType, memberName)
-            elif isBuiltinType(try typeBaseName(ownerType)):
-                declaration = try resolveBuiltinTypeMember(c, ownerType, memberName)
-            else:
-                throw ownerErr
-            ..
-        ..
+        ownerType := receiver.ownerType
+        declaration := try lookupMember(c, receiver.receiver, ownerType, memberName, scope)
         bindingCount := c.bindingParams.count()
         defer restoreBindingCount(c, bindingCount)
         if ownerType != none:
@@ -2650,7 +3311,12 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
                 ret value.type
             ..
         ..
-        indexType := try checkExpression(c, value.index, scope)
+        indexType nt.Type*
+        if isContextualNumericExpression(value.index):
+            indexType = try checkExpressionWithExpectedType(c, value.index, try makeSimpleType(c, "u64"), scope)
+        else:
+            indexType = try checkExpression(c, value.index, scope)
+        ..
         if not isIntegerType(indexType):
             throw "subscript index must be an integer"
         ..
@@ -2680,7 +3346,7 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
             throw "array elements cannot have void or throwing types"
         ..
         if not value.inferLength && value.length != none:
-            lengthType := try checkExpression(c, value.length, scope)
+            lengthType := try checkExpressionWithExpectedType(c, value.length, try makeSimpleType(c, "u64"), scope)
             if not isIntegerType(lengthType):
                 throw "array length must be an integer"
             ..
@@ -2699,9 +3365,12 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         ret valueType
     case nt.Expr.InlineLLVM:
         try checkType(c, value.type, scope, false)
+        # Inline LLVM owns its operands as directive input. Leave numeric
+        # literals unresolved here: its consumers distinguish literal tokens
+        # from runtime values, and the runtime operand path rejects Any types.
         for i := 0 to value.args.count():
             _ := try checkExpression(c, value.args.get(i), scope)
-        ..
+            ..
         try checkInlineLLVMOperation(value.operation, value.args.count())
         if isThrowingType(value.type):
             throw "inline LLVM result cannot have a throwing type"
@@ -2746,6 +3415,13 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
                 try setCallFailureContext(c, value.assignment)
                 throw "initializer type is incompatible with the declared variable type"
             ..
+        ..
+        if isAnyIntegerType(resultType) || isAnyFloatType(resultType):
+            if not (try setNumericExpressionFailurePosition(c, value.assignment, 0)):
+                c.failurePos = value.sourcePos
+                c.hasFailurePos = true
+            ..
+            throw "numeric variable requires an explicit type or a typed context"
         ..
         if isVoidType(resultType) || isThrowingType(resultType):
             throw try strgs.concat("variables cannot have void or throwing types: ", value.name)
@@ -2820,6 +3496,20 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         else:
             throw "destructuring requires a throwing call"
         ..
+    case nt.Expr.TypeInfo:
+        try checkType(c, value.operand, scope, false)
+        if isVoidType(value.operand):
+            throw "typeinfo cannot be applied to void"
+        ..
+        descriptor := try makeSimpleType(c, "TypeInfo")
+        match descriptor as named:
+        case nt.Type.Named:
+            named.decl = try coreTypeDeclaration(c, "TypeInfo")
+        else:
+            throw "invalid core TypeInfo type"
+        ..
+        value.type = try makePointerType(c, descriptor)
+        ret value.type
     case nt.Expr.Sizeof:
         try checkType(c, value.operand, scope, false)
         if isVoidType(value.operand):
@@ -2900,12 +3590,42 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
             ..
             value.type = try numericPromotion(c, leftType, rightType)
         elif value.op == tkt.KwType.CMP_LT || value.op == tkt.KwType.CMP_GT || value.op == tkt.KwType.CMP_LTEQ || value.op == tkt.KwType.CMP_GTEQ:
+            leftIsAnyNumeric := isAnyIntegerType(leftType) || isAnyFloatType(leftType)
+            rightIsAnyNumeric := isAnyIntegerType(rightType) || isAnyFloatType(rightType)
+            if leftIsAnyNumeric && not rightIsAnyNumeric && isContextualExpression(value.left):
+                leftType = try checkExpressionWithExpectedType(c, value.left, rightType, scope)
+            elif rightIsAnyNumeric && not leftIsAnyNumeric && isContextualExpression(value.right):
+                rightType = try checkExpressionWithExpectedType(c, value.right, leftType, scope)
+            ..
             if not isNumericType(leftType) || not isNumericType(rightType):
                 throw "ordering comparisons require numeric operands"
             ..
+            if isAnyIntegerType(leftType) || isAnyFloatType(leftType) || isAnyIntegerType(rightType) || isAnyFloatType(rightType):
+                foundPosition := try setNumericExpressionFailurePosition(c, value.left, 0)
+                if not foundPosition:
+                    _ := try setNumericExpressionFailurePosition(c, value.right, 0)
+                ..
+                throw "numeric comparison requires a concrete type context"
+            ..
             value.type = try makeSimpleType(c, "bool")
         elif value.op == tkt.KwType.CMP_EQ || value.op == tkt.KwType.CMP_NEQ:
-                if not (try isCompatible(c, leftType, rightType)) && not (try isCompatible(c, rightType, leftType)):
+            leftIsAnyNumeric := isAnyIntegerType(leftType) || isAnyFloatType(leftType)
+            rightIsAnyNumeric := isAnyIntegerType(rightType) || isAnyFloatType(rightType)
+            if leftIsAnyNumeric && not rightIsAnyNumeric && isContextualExpression(value.left):
+                leftType = try checkExpressionWithExpectedType(c, value.left, rightType, scope)
+            elif rightIsAnyNumeric && not leftIsAnyNumeric && isContextualExpression(value.right):
+                rightType = try checkExpressionWithExpectedType(c, value.right, leftType, scope)
+            ..
+            if isAnyIntegerType(leftType) || isAnyFloatType(leftType) || isAnyIntegerType(rightType) || isAnyFloatType(rightType):
+                foundPosition := try setNumericExpressionFailurePosition(c, value.left, 0)
+                if not foundPosition:
+                    _ := try setNumericExpressionFailurePosition(c, value.right, 0)
+                ..
+                throw "numeric comparison requires a concrete type context"
+            ..
+            if not (try isCompatible(c, leftType, rightType)) && not (try isCompatible(c, rightType, leftType)):
+                c.failurePos = value.sourcePos
+                c.hasFailurePos = true
                 throw "comparison operands have incompatible types"
             ..
             value.protoEquality = try isProtocolValueType(c, leftType)
@@ -2948,6 +3668,7 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         case dclr.DeclKind.Function:
             priorDiagnostic := saveCallDiagnostic(c)
             c.callDiagnosticPos = value.sourcePos
+            c.hasCallDiagnosticSpan = false
             c.callSignaturePos = value.decl.sourcePos
             c.hasCallDiagnostic = true
             if directKind.typeParams.count() != 0:
@@ -2974,6 +3695,7 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         ..
         priorDiagnostic := saveCallDiagnostic(c)
         c.callDiagnosticPos = value.sourcePos
+        c.hasCallDiagnosticSpan = false
         c.callSignaturePos = value.decl.sourcePos
         c.hasCallDiagnostic = true
         value.type = try instantiateGenericCall(c, value.decl, value.args, value.typeArgs, scope, addrof value.typeArgs)
@@ -2982,7 +3704,11 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         ret value.type
     case nt.Expr.IndirectCall:
         priorDiagnostic := saveCallDiagnostic(c)
-        c.callDiagnosticPos = value.sourcePos
+        c.callDiagnosticPos = callTargetPosition(value.owner, value.sourcePos)
+        c.callDiagnosticStart = value.sourceStart
+        c.callDiagnosticEnd = value.sourceEnd
+        c.hasCallDiagnosticSpan = value.sourceEnd > value.sourceStart
+        c.callArgumentSpans = value.argumentSpans
         c.callSignaturePos = org.FilePos(line=0, column=0)
         c.callSignatureFile = none
         match value.owner as callOwner:
@@ -3011,7 +3737,11 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         ret value.type
     case nt.Expr.TemplatedIndirectCall:
         priorDiagnostic := saveCallDiagnostic(c)
-        c.callDiagnosticPos = value.sourcePos
+        c.callDiagnosticPos = callTargetPosition(value.owner, value.sourcePos)
+        c.callDiagnosticStart = value.sourceStart
+        c.callDiagnosticEnd = value.sourceEnd
+        c.hasCallDiagnosticSpan = value.sourceEnd > value.sourceStart
+        c.callArgumentSpans = value.argumentSpans
         c.callSignaturePos = org.FilePos(line=0, column=0)
         c.callSignatureFile = none
         c.hasCallDiagnostic = true
@@ -3052,9 +3782,21 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         ret value.type
     case nt.Expr.Try:
         if c.deferDepth != 0:
+            c.failurePos = value.sourcePos
+            c.hasFailurePos = true
+            c.hasCallDiagnostic = false
+            c.hasFailureSourceSpan = value.sourceEnd > value.sourceStart
+            c.failureSourceStart = value.sourceStart
+            c.failureSourceEnd = value.sourceEnd
             throw "try cannot be used in a deferred statement or expression"
         ..
         if c.returnType == none || not isThrowingType(c.returnType):
+            c.failurePos = value.sourcePos
+            c.hasFailurePos = true
+            c.hasCallDiagnostic = false
+            c.hasFailureSourceSpan = value.sourceEnd > value.sourceStart
+            c.failureSourceStart = value.sourceStart
+            c.failureSourceEnd = value.sourceEnd
             throw "try requires a throwing function"
         ..
         priorTryDepth := c.tryDepth
@@ -3065,6 +3807,12 @@ checkExpression(c Checker*, expression nt.Expr*, scope dclr.Scope*) !nt.Type*:
         case nt.Type.Throwing:
             value.type = throwing.ofType
         else:
+            c.failurePos = value.sourcePos
+            c.hasFailurePos = true
+            c.hasCallDiagnostic = false
+            c.hasFailureSourceSpan = value.sourceEnd > value.sourceStart
+            c.failureSourceStart = value.sourceStart
+            c.failureSourceEnd = value.sourceEnd
             throw "try requires a throwing call"
         ..
         ret value.type
@@ -3179,7 +3927,11 @@ isProtocolValueType(c Checker*, type nt.Type*) !bool:
     ..
     match type as value:
     case nt.Type.Pointer:
-        ret try isProtocolValueType(c, value.toType)
+        # A pointer to a protocol compares by pointer identity. Protocol
+        # aggregate equality is only needed when comparing the erased value
+        # itself; routing pointer values through that lowering emits
+        # extractvalue instructions against LLVM ptr.
+        ret false
     case nt.Type.Owned:
         ret try isProtocolValueType(c, value.ofType)
     case nt.Type.Named:
@@ -3322,6 +4074,12 @@ checkCallArgsWithTypes(c Checker*, expected nt.NodeArray[nt.Type*], actual nt.No
         ..
         actualType = try applyNumericContext(c, actual.get(i), expectedType, actualType)
         if not (try isCompatible(c, expectedType, actualType)):
+            if i < c.callArgumentSpans.count():
+                argumentSpan := try c.callArgumentSpans.get(i)
+                c.failureSourceStart = argumentSpan.sourceStart
+                c.failureSourceEnd = argumentSpan.sourceEnd
+                c.hasFailureSourceSpan = argumentSpan.sourceEnd > argumentSpan.sourceStart
+            ..
             throw "call argument type is incompatible with the function signature"
         ..
     ..
@@ -3340,10 +4098,39 @@ expressionTypes(c Checker*, expressions nt.NodeArray[nt.Expr*], scope dclr.Scope
         case nt.Expr.InferredStructConstructor:
             try types.pushRight(ctx.alloc, none)
         else:
-            try types.pushRight(ctx.alloc, try checkExpression(c, expression, scope))
+            if isContextualNumericExpression(expression):
+                try types.pushRight(ctx.alloc, none)
+            else:
+                try types.pushRight(ctx.alloc, try checkExpression(c, expression, scope))
+            ..
         ..
     ..
     ret move types
+..
+
+isContextualNumericExpression(expression nt.Expr*) bool:
+    if expression == none:
+        ret false
+    ..
+    match expression as value:
+    case nt.Expr.Literal:
+        match value.literal as literal:
+        case nt.Literal.Number:
+            ret true
+        case nt.Literal.HexNumber:
+            ret true
+        else:
+            ret false
+        ..
+    case nt.Expr.Unary:
+        ret value.op == tkt.KwType.MINUS && isContextualNumericExpression(value.operand)
+    case nt.Expr.Binary:
+        arithmetic := value.op == tkt.KwType.PLUS || value.op == tkt.KwType.MINUS || value.op == tkt.KwType.ASTERIX || value.op == tkt.KwType.SLASH || value.op == tkt.KwType.PERCENT
+        bitwise := value.op == tkt.KwType.AMPERSAND || value.op == tkt.KwType.CARET || value.op == tkt.KwType.PIPE
+        ret (arithmetic || bitwise) && isContextualNumericExpression(value.left) && isContextualNumericExpression(value.right)
+    else:
+        ret false
+    ..
 ..
 
 checkCallArgs(c Checker*, expected nt.NodeArray[nt.Type*], actual nt.NodeArray[nt.Expr*], scope dclr.Scope*) !void:
@@ -3356,7 +4143,7 @@ checkArrayConstructor(c Checker*, arrayExpression nt.Expr*, arguments nt.NodeArr
     case nt.Expr.Array:
         try checkType(c, array.type, scope, false)
         if array.length != none:
-            lengthType := try checkExpression(c, array.length, scope)
+            lengthType := try checkExpressionWithExpectedType(c, array.length, try makeSimpleType(c, "u64"), scope)
             if not isIntegerType(lengthType):
                 throw "array length must be an integer"
             ..
@@ -3380,7 +4167,7 @@ checkArrayConstructor(c Checker*, arrayExpression nt.Expr*, arguments nt.NodeArr
             index u64 = positionalIndex
             match argument as designated:
             case nt.Expr.Assign:
-                indexType := try checkExpression(c, designated.assignee, scope)
+                indexType := try checkExpressionWithExpectedType(c, designated.assignee, try makeSimpleType(c, "u64"), scope)
                 if not isIntegerType(indexType):
                     throw "array initializer index must be an integer"
                 ..
@@ -3681,7 +4468,7 @@ methodOwnerType(declaration dclr.Decl*) !nt.Type*:
     ret none
 ..
 
-genericParams(declaration dclr.Decl*) !dclr.DeclArray:
+pub genericParams(declaration dclr.Decl*) !dclr.DeclArray:
     match declaration.kind as kind:
     case dclr.DeclKind.Function:
         ownerType := try methodOwnerType(declaration)
@@ -4074,6 +4861,8 @@ checkProtoImplCall(c Checker*, owner nt.Expr*, arguments nt.NodeArray[nt.Expr*],
     resultType := implementationType
     if protoImplOperation(owner) == "implBorrow":
         resultType = try makePointerType(c, implementationType)
+    elif implementationDecl.defaultDestructorDecl != none || nt.hasBoxedPrototypeField(implementationType, 0):
+        throw "use implBorrow to access an implementation that owns resources"
     ..
     ret try makeNodeType(c, nt.Type.Throwing(ofType=resultType))
 ..
@@ -4102,6 +4891,8 @@ checkProtoViewCall(c Checker*, owner nt.Expr*, arguments nt.NodeArray[nt.Expr*],
     case dclr.DeclKind.Struct:
         implementationTypes = value.implements
     case dclr.DeclKind.Union:
+        implementationTypes = value.implements
+    case dclr.DeclKind.Proto:
         implementationTypes = value.implements
     else:
         throw "proto view receiver must be a struct or union implementation"
@@ -4137,6 +4928,39 @@ checkProtoViewCall(c Checker*, owner nt.Expr*, arguments nt.NodeArray[nt.Expr*],
     ..
     if not implementsTarget:
         throw "implementation does not implement the requested prototype"
+    ..
+    if protoViewOperation(owner) == "proto":
+        if isPointerType(implementationType):
+            throw "use protoBorrow to convert a pointer receiver"
+        ..
+        match implementationExpr as receiver:
+        case nt.Expr.Named:
+            if receiver.decl != none:
+                match receiver.decl.kind as declaration:
+                case dclr.DeclKind.Variable:
+                    if declaration.isGlobal || declaration.isConst:
+                        throw "box a local value or use protoBorrow for shared storage"
+                    ..
+                else:
+                ..
+            ..
+        case nt.Expr.Unary:
+            if try isAssignableExpr(implementationExpr):
+                throw "box a local value or use protoBorrow for indirectly addressed storage"
+            ..
+        case nt.Expr.Move:
+            throw "proto already transfers its receiver after successful allocation"
+        case nt.Expr.MemberAccess:
+            throw "move the implementation into a local before boxing a field"
+        case nt.Expr.Subscript:
+            throw "move the implementation into a local before boxing an element"
+        else:
+        ..
+        owned := try makeNodeType(c, nt.Type.Owned(ofType=targetType))
+        ret try makeNodeType(c, nt.Type.Throwing(ofType=owned))
+    ..
+    if not isPointerType(implementationType) && not (try isAssignableExpr(implementationExpr)):
+        throw "protoBorrow requires an addressable implementation"
     ..
     ret targetType
 ..
@@ -4452,7 +5276,10 @@ parseUnsignedConstant(value str) !u64:
     count := value.countBytes()
     base u64 = 10
     start u64 = 0
-    if count > 2 && strgs.byteAt(value, 0) == 48 && (strgs.byteAt(value, 1) == 120 || strgs.byteAt(value, 1) == 88):
+    if count > 3 && strgs.byteAt(value, 0) == 117 && strgs.byteAt(value, 1) == 48 && (strgs.byteAt(value, 2) == 120 || strgs.byteAt(value, 2) == 88):
+        base = 16
+        start = 3
+    elif count > 2 && strgs.byteAt(value, 0) == 48 && (strgs.byteAt(value, 1) == 120 || strgs.byteAt(value, 1) == 88):
         base = 16
         start = 2
     ..
@@ -4519,6 +5346,13 @@ checkVariableDeclaration(c Checker*, declaration dclr.Decl*, scope dclr.Scope*) 
             throw "variable type cannot be inferred without an initializer"
         ..
         resolvedType = try substituteType(c, resolvedType)
+        if isAnyIntegerType(resolvedType) || isAnyFloatType(resolvedType):
+            if not (try setNumericExpressionFailurePosition(c, value.initializer, 0)):
+                c.failurePos = declaration.sourcePos
+                c.hasFailurePos = true
+            ..
+            throw "numeric variable requires an explicit type or a typed context"
+        ..
         if isVoidType(resolvedType) || isThrowingType(resolvedType):
             throw "variables cannot have void or throwing types"
         ..
@@ -4616,7 +5450,11 @@ checkStatement(c Checker*, statement nt.Stmt*, scope dclr.Scope*) !void:
     case nt.Stmt.Body:
         throw "body cannot appear as a standalone statement"
     case nt.Stmt.Expression:
-        _ := try checkExpression(c, value.expr, scope)
+        expressionType := try checkExpression(c, value.expr, scope)
+        if isAnyIntegerType(expressionType) || isAnyFloatType(expressionType):
+            _ := try setNumericExpressionFailurePosition(c, value.expr, 0)
+            throw "numeric expression requires a concrete type context"
+        ..
     case nt.Stmt.Break:
         if c.loopDepth == 0:
             throw "break is only valid inside a loop"
@@ -4638,14 +5476,22 @@ checkStatement(c Checker*, statement nt.Stmt*, scope dclr.Scope*) !void:
             priorDeferDepth := c.deferDepth
             c.deferDepth = priorDeferDepth + 1
             defer c.deferDepth = priorDeferDepth
-            _ := try checkExpression(c, value.expr, scope)
+            deferredType := try checkExpression(c, value.expr, scope)
+            if isAnyIntegerType(deferredType) || isAnyFloatType(deferredType):
+                _ := try setNumericExpressionFailurePosition(c, value.expr, 0)
+                throw "deferred numeric expression requires a concrete type context"
+            ..
         ..
     case nt.Stmt.OnError:
         if value.expr != none:
             priorDeferDepth := c.deferDepth
             c.deferDepth = priorDeferDepth + 1
             defer c.deferDepth = priorDeferDepth
-            _ := try checkExpression(c, value.expr, scope)
+            deferredType := try checkExpression(c, value.expr, scope)
+            if isAnyIntegerType(deferredType) || isAnyFloatType(deferredType):
+                _ := try setNumericExpressionFailurePosition(c, value.expr, 0)
+                throw "deferred numeric expression requires a concrete type context"
+            ..
         ..
         if value.body != none:
             priorDeferDepth := c.deferDepth
@@ -4660,7 +5506,11 @@ checkStatement(c Checker*, statement nt.Stmt*, scope dclr.Scope*) !void:
         if value.body != none:
             try checkBody(c, value.body)
         elif value.expr != none:
-            _ := try checkExpression(c, value.expr, scope)
+            expressionType := try checkExpression(c, value.expr, scope)
+            if isAnyIntegerType(expressionType) || isAnyFloatType(expressionType):
+                _ := try setNumericExpressionFailurePosition(c, value.expr, 0)
+                throw "numeric expression requires a concrete type context"
+            ..
         ..
     case nt.Stmt.Bounded:
         for i := 0 to value.predicates.count():
@@ -4671,7 +5521,13 @@ checkStatement(c Checker*, statement nt.Stmt*, scope dclr.Scope*) !void:
         ..
         for i := 0 to value.pointers.count():
             pointerType := try checkExpression(c, value.pointers.get(i), scope)
-            extentType := try checkExpression(c, value.extents.get(i), scope)
+            extentExpression := try value.extents.get(i)
+            extentType nt.Type*
+            if isContextualNumericExpression(extentExpression):
+                extentType = try checkExpressionWithExpectedType(c, extentExpression, try makeSimpleType(c, "u64"), scope)
+            else:
+                extentType = try checkExpression(c, extentExpression, scope)
+            ..
             if not isPointerType(pointerType) || not isIntegerType(extentType):
                 throw "bounded pointer extents require a pointer and integer count"
             ..
@@ -4679,6 +5535,10 @@ checkStatement(c Checker*, statement nt.Stmt*, scope dclr.Scope*) !void:
         try checkBody(c, value.body)
     case nt.Stmt.Match:
         matchType := try checkExpression(c, value.expression, scope)
+        if isAnyIntegerType(matchType) || isAnyFloatType(matchType):
+            _ := try setNumericExpressionFailurePosition(c, value.expression, 0)
+            throw "numeric match expression requires an explicit type or typed context"
+        ..
         match matchType as pointerType:
         case nt.Type.Pointer:
             value.pointerMode = true
@@ -4812,11 +5672,22 @@ checkStatement(c Checker*, statement nt.Stmt*, scope dclr.Scope*) !void:
         else:
         ..
         indexType := try checkExpression(c, value.index, value.scope)
+        if (isAnyIntegerType(indexType) || isAnyFloatType(indexType)) && (isAnyIntegerType(boundExpressionType) || isAnyFloatType(boundExpressionType)):
+            foundPosition := try setNumericExpressionFailurePosition(c, value.index, 0)
+            if not foundPosition:
+                _ := try setNumericExpressionFailurePosition(c, value.bound, 0)
+            ..
+            throw "for-loop numeric values require an explicit type or a typed bound"
+        ..
         if not isIntegerType(indexType) || not isIntegerType(boundExpressionType):
             throw "for-loop index and bound must be integers"
         ..
         if not (try sameType(indexType, boundExpressionType, 0)):
-            boundExpressionType = try applyNumericContext(c, value.bound, indexType, boundExpressionType)
+            if isContextualNumericExpression(value.bound):
+                boundExpressionType = try checkExpressionWithExpectedType(c, value.bound, indexType, value.scope)
+            else:
+                boundExpressionType = try applyNumericContext(c, value.bound, indexType, boundExpressionType)
+            ..
         ..
         if not (try sameType(indexType, boundExpressionType, 0)):
             throw "for-loop index and bound must have the same type"
@@ -5163,6 +6034,80 @@ checkImplementations(c Checker*, owner dclr.Decl*, implementations nt.NodeArray[
     ..
 ..
 
+checkProtoComposition(c Checker*, owner dclr.Decl*, implementations nt.NodeArray[nt.Type*], scope dclr.Scope*) !void:
+    ownerKind := owner.kind
+    match ownerKind as source:
+    case dclr.DeclKind.Proto:
+        for i := 0 to implementations.count():
+            targetType := try implementations.get(i)
+            try checkType(c, targetType, scope, false)
+            target := try typeDeclaration(c, targetType)
+            match target.kind as targetKind:
+            case dclr.DeclKind.Proto:
+                mapped := dclr.emptyDeclArray()
+                for j := 0 to targetKind.methods.count():
+                    required := try targetKind.methods.get(j)
+                    requiredKind := required.kind
+                    match requiredKind as requiredFunction:
+                    case dclr.DeclKind.Function:
+                        prefix := try strgs.concat(targetKind.name, ".")
+                        defer prefix.free()
+                        methodName := try strgs.trimPrefix(requiredFunction.name, prefix)
+                        defer methodName.free()
+                        sourceMethod dclr.Decl* = none
+                        for k := 0 to source.methods.count():
+                            candidate := try source.methods.get(k)
+                            candidateKind := candidate.kind
+                            match candidateKind as candidateFunction:
+                            case dclr.DeclKind.Function:
+                                candidatePrefix := try strgs.concat(source.name, ".")
+                                defer candidatePrefix.free()
+                                candidateName := try strgs.trimPrefix(candidateFunction.name, candidatePrefix)
+                                defer candidateName.free()
+                                if candidateName == methodName:
+                                    sourceMethod = candidate
+                                    break
+                                ..
+                            else:
+                                continue
+                            ..
+                        ..
+                        if sourceMethod == none:
+                            throw try strgs.concat("composed prototype is missing method '", methodName)
+                        ..
+                        sourceFunction := sourceMethod.kind
+                        sourceHeader dclr.Scope* = none
+                        requiredHeader dclr.Scope* = none
+                        match sourceFunction as function:
+                        case dclr.DeclKind.Function:
+                            if sourceMethod.methodNoContext != required.methodNoContext:
+                                throw "composed prototype method context does not match"
+                            ..
+                            if sourceMethod.sourceHeader != none: sourceHeader = sourceMethod.sourceHeader.scope ..
+                        else:
+                            throw "composed prototype method is not a function"
+                        ..
+                        if required.sourceHeader != none: requiredHeader = required.sourceHeader.scope ..
+                        sourceType := try typeOfDecl(c, sourceMethod, sourceHeader)
+                        requiredType := try typeOfDecl(c, required, requiredHeader)
+                        if not (try sameType(sourceType, requiredType, 0)):
+                            throw "composed prototype method signature does not match"
+                        ..
+                        try mapped.pushRight(ctx.alloc, sourceMethod)
+                    else:
+                        throw "composed prototype contains a non-function method"
+                    ..
+                ..
+                try owner.protoImplementations.pushRight(ctx.alloc, dclr.ProtoImplementation(prototype=target, methods=move mapped))
+            else:
+                throw "prototype composition target must be a prototype"
+            ..
+        ..
+    else:
+        throw "prototype composition requires a prototype declaration"
+    ..
+..
+
 checkGlobal(c Checker*, statement nt.GlobalStmt*) !void:
     match statement as value:
     case nt.GlobalStmt.Struct:
@@ -5267,9 +6212,7 @@ checkGlobal(c Checker*, statement nt.GlobalStmt*) !void:
             method.decl.methodNoContext = method.noContext
             method.decl.protoMethodIndex = i
         ..
-        for i := 0 to value.implements.count():
-            try checkType(c, value.implements.get(i), value.scope, false)
-        ..
+        try checkProtoComposition(c, try c.module.getDecl(value.id), value.implements, value.scope)
         for i := 0 to value.methods.count():
             method := try value.methods.get(i)
             try checkFunction(c, method.header, method.returnType, none)
@@ -5319,8 +6262,20 @@ recordCheckFailure(c Checker*, failure error, declaration dclr.Decl*) !void:
     ..
     position := org.FilePos(line=0, column=0)
     code str = "TYPE_CHECK"
-    hasCallSite := c.hasCallDiagnostic
-    isCallArgumentTypeError := failure.message() == "call argument type is incompatible with the function signature" && hasCallSite
+    failureMessage := failure.message()
+    isComparisonTypeError := failureMessage == "comparison operands have incompatible types"
+    isIntegerRangeError := failureMessage == "integer constant is outside the range of the expected type"
+    isUnresolvedNumericError := failureMessage == "numeric variable requires an explicit type or a typed context" || failureMessage == "numeric expression requires a concrete type context" || failureMessage == "deferred numeric expression requires a concrete type context" || failureMessage == "numeric match expression requires an explicit type or typed context" || failureMessage == "numeric comparison requires a concrete type context"
+    hasCallSite := c.hasCallDiagnostic && not isComparisonTypeError
+    isCallArgumentTypeError := failureMessage == "call argument type is incompatible with the function signature" && hasCallSite
+    help str = ""
+    if isIntegerRangeError:
+        code = "NUMERIC_LITERAL_RANGE"
+        help = "Use a wider expected type or change the constant so it fits."
+    elif isUnresolvedNumericError:
+        code = "NUMERIC_TYPE_REQUIRED"
+        help = "Give the value an explicit numeric type (for example, `value i64 = 0`) or use it where a numeric type is already known."
+    ..
     relatedFile fctx.FileCtx* = none
     relatedPos := org.FilePos(line=0, column=0)
     if declaration != none:
@@ -5335,22 +6290,50 @@ recordCheckFailure(c Checker*, failure error, declaration dclr.Decl*) !void:
         relatedPos = c.callSignaturePos
         if isCallArgumentTypeError:
             code = "CALL_ARGUMENT_TYPE"
-        else:
+        elif not isIntegerRangeError && not isUnresolvedNumericError:
             code = "CALL_SITE_TYPE"
         ..
+    ..
+    spanLength u64 = 0
+    if isComparisonTypeError:
+        spanLength = 2
+    ..
+    hasSourceSpan := hasCallSite && c.hasCallDiagnosticSpan
+    sourceStart u64 = 0
+    sourceEnd u64 = 0
+    if c.hasFailureSourceSpan:
+        hasSourceSpan = true
+        sourceStart = c.failureSourceStart
+        sourceEnd = c.failureSourceEnd
+    ..
+    if hasSourceSpan && not c.hasFailureSourceSpan:
+        sourceStart = c.callDiagnosticStart
+        sourceEnd = c.callDiagnosticEnd
     ..
     try c.errors.pushRight(comperr.CompErr(
         file=c.file,
         org=org.Origin(filePath=c.file.path, position=position),
+        spanLength=spanLength,
+        hasSourceSpan=hasSourceSpan,
+        sourceStart=sourceStart,
+        sourceEnd=sourceEnd,
         relatedFile=relatedFile,
         relatedPos=relatedPos,
+        relatedMore=none,
         code=code,
-        msg=failure.message(),
-        help="",
+        msg=failureMessage,
+        help=help,
         sev=comperr.Severity.ERROR,
     ))
     c.hasCallDiagnostic = false
+    c.hasCallDiagnosticSpan = false
+    c.callArgumentSpans = nt.emptySourceSpanArray()
+    c.callDiagnosticStart = 0
+    c.callDiagnosticEnd = 0
     c.hasFailurePos = false
+    c.hasFailureSourceSpan = false
+    c.failureSourceStart = 0
+    c.failureSourceEnd = 0
 ..
 
 checkRoot(c Checker*, root nt.Root*) !void:
@@ -5436,6 +6419,14 @@ pub runGraph(files fctx.FileArray) !error:
     if files.count() == 0:
         ret errs.ok()
     ..
+    lspAnalysis := false
+    for i := 0 to files.count():
+        candidate := try files.get(i)
+        if candidate.collectDiagnostics:
+            lspAnalysis = true
+            break
+        ..
+    ..
     corePath := try path.join([]str(gl.stdLibRoot, "core.mg"))
     defer corePath.free()
     coreModule := try dclr.getModuleFromPath(corePath)
@@ -5455,11 +6446,18 @@ pub runGraph(files fctx.FileArray) !error:
         checkingSpecialization=false,
         unsafeDepth=0,
         callDiagnosticPos=org.FilePos(line=0, column=0),
+        callDiagnosticStart=0,
+        callDiagnosticEnd=0,
+        hasCallDiagnosticSpan=false,
+        callArgumentSpans=nt.emptySourceSpanArray(),
         callSignaturePos=org.FilePos(line=0, column=0),
         callSignatureFile=none,
         hasCallDiagnostic=false,
         failurePos=org.FilePos(line=0, column=0),
         hasFailurePos=false,
+        failureSourceStart=0,
+        failureSourceEnd=0,
+        hasFailureSourceSpan=false,
     )
     for i := 0 to files.count():
         file := try files.get(i)
@@ -5491,7 +6489,15 @@ pub runGraph(files fctx.FileArray) !error:
     if checker.errors.count() != 0:
         for i := 0 to checker.errors.count():
             diagnostic := try checker.errors.get(i)
-            diagnostic.log()
+            if diagnostic.file != none && diagnostic.file.collectDiagnostics:
+                severity u8 = 1
+                if diagnostic.sev == comperr.Severity.WARNING:
+                    severity = 2
+                ..
+                try diagnostic.file.addFrontendDiagnostic(diagnostic.code, diagnostic.msg, diagnostic.help, severity, diagnostic.org.position)
+            elif not lspAnalysis:
+                diagnostic.log()
+            ..
         ..
         firstDiagnostic := try checker.errors.get(0)
         message := try strgs.concat("type checking failed: ", firstDiagnostic.file.path)

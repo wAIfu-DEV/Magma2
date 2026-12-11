@@ -1,5 +1,5 @@
 mod websocket
-# Blocking RFC 6455 client over TCP or TLS.
+# Blocking RFC 6455 client and server connections over TCP or TLS.
 
 use "std:allocator" as allocator
 use "std:base64" as base64
@@ -18,6 +18,7 @@ use "std:writer" as writer
 use "std:net/address" as address
 use "std:net/dns" as dns
 use "std:net/socket" as socket
+use "std:net/tcp" as tcp
 use "std:footgun" as fg
 use "std:checked" as checked
 
@@ -59,6 +60,7 @@ pub Client impl reader.Reader writer.Writer(
     resolver dns.Resolver
     transport socket.Socket
     secure bool
+    serverSide bool
     active bool
     closing bool
     maxMessageBytes u64
@@ -379,15 +381,21 @@ connectTransport(host str, service str, secure bool, options Options) !$Client:
     transport := try socket.open(endpoints[0].address.family, socket.TYPE_STREAM)
     onerror transport.close()
     try transport.connect(endpoints[0])
-    client Client
-    memory.set(addrof client, sizeof Client, 0)
-    client.allocator = a
-    client.resolver = move resolver
-    client.transport = move transport
-    client.secure = secure
-    client.active = true
-    client.maxMessageBytes = options.maxMessageBytes
-    ret client
+    client := Client(
+        allocator=a,
+        resolver=move resolver,
+        transport=move transport,
+        secure=secure,
+        serverSide=false,
+        active=true,
+        closing=false,
+        maxMessageBytes=options.maxMessageBytes,
+        readBuffer=none,
+        readCount=0,
+        readOffset=0,
+        readBufferActive=false,
+    )
+    ret move client
 ..
 
 pub connect(url str, headers Header[], options Options) !$Client:
@@ -400,8 +408,93 @@ pub connect(url str, headers Header[], options Options) !$Client:
         throw errors.failure("secure WebSocket connections are not yet supported")
     ..
     client := try connectTransport(parsed.host, parsed.service, parsed.secure, options)
+    onerror client.close()
     try client.openingHandshake(addrof parsed, headers, options.maxHeaderBytes)
     ret move client
+..
+
+# Accepts a connected TCP stream, validates a WebSocket opening request, sends
+# the RFC 6455 upgrade response, and returns the server-side connection. The
+# stream is consumed whether the upgrade succeeds or fails.
+pub accept(stream $tcp.Stream, options Options) !$Client:
+    if options.maxHeaderBytes < 4 || options.maxMessageBytes == 0:
+        try stream.close()
+        throw errors.invalidArgument("invalid WebSocket server limits")
+    ..
+    client := Client(
+        allocator=ctx.alloc,
+        resolver=memory.zeroValue[dns.Resolver](),
+        transport=move stream.socket,
+        secure=false,
+        serverSide=true,
+        active=true,
+        closing=false,
+        maxMessageBytes=options.maxMessageBytes,
+        readBuffer=none,
+        readCount=0,
+        readOffset=0,
+        readBufferActive=false,
+    )
+    onerror:
+        client.close()
+    ..
+
+    request := try client.readHeaders(options.maxHeaderBytes)
+    defer request.free()
+    if validUpgradeRequest(request) == false:
+        throw errors.failure("invalid WebSocket opening request")
+    ..
+
+    key := headerValue(request, "Sec-WebSocket-Key")
+    decodedKey := try base64.decode(key)
+    defer slices.free(decodedKey)
+    if slices.count(decodedKey) != 16:
+        throw errors.failure("WebSocket key must decode to 16 bytes")
+    ..
+    expected := try acceptFor(key)
+    defer expected.free()
+    response := try builder.newWithCapacity(192)
+    defer response.free()
+    try response.appendBorrowed("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    try response.appendBorrowed(expected)
+    try response.appendBorrowed("\r\n\r\n")
+    serialized := try response.build()
+    defer serialized.free()
+    try writeTransportAll(addrof client, serialized)
+    unsafe: ret move client ..
+..
+
+validUpgradeRequest(request str) bool:
+    if request.countBytes() < 16:
+        ret false
+    ..
+    if strings.byteAt(request, 0) != 71 || strings.byteAt(request, 1) != 69 || strings.byteAt(request, 2) != 84 || strings.byteAt(request, 3) != 32:
+        ret false
+    ..
+    firstLineEnd u64 = 0
+    loop firstLineEnd + 1 < request.countBytes() && (strings.byteAt(request, firstLineEnd) != 13 || strings.byteAt(request, firstLineEnd + 1) != 10):
+        firstLineEnd = firstLineEnd + 1
+    ..
+    if firstLineEnd + 1 >= request.countBytes() || firstLineEnd < 9:
+        ret false
+    ..
+    line := strings.fromPtrNoCopy(strings.toPtr(request), firstLineEnd)
+    if strings.byteAt(line, firstLineEnd - 9) != 32 || strings.byteAt(line, firstLineEnd - 8) != 72 || strings.byteAt(line, firstLineEnd - 7) != 84 || strings.byteAt(line, firstLineEnd - 6) != 84 || strings.byteAt(line, firstLineEnd - 5) != 80 || strings.byteAt(line, firstLineEnd - 4) != 47 || strings.byteAt(line, firstLineEnd - 3) != 49 || strings.byteAt(line, firstLineEnd - 2) != 46 || strings.byteAt(line, firstLineEnd - 1) != 49:
+        ret false
+    ..
+    if equalInsensitive(headerValue(request, "Upgrade"), "websocket") == false:
+        ret false
+    ..
+    if containsToken(headerValue(request, "Connection"), "Upgrade") == false:
+        ret false
+    ..
+    if headerValue(request, "Host").countBytes() == 0:
+        ret false
+    ..
+    if strings.compare(headerValue(request, "Sec-WebSocket-Version"), "13") == false:
+        ret false
+    ..
+    ret headerValue(request, "Sec-WebSocket-Key").countBytes() > 0
 ..
 
 Client.sendFrame(opcode u8, payload str) !void:
@@ -409,21 +502,23 @@ Client.sendFrame(opcode u8, payload str) !void:
         throw errors.wouldOverflow("WebSocket message exceeds configured limit")
     ..
     mask := [4]u8
-    maskView u8[] = mask
-    try random.bytesTo(maskView)
+    if this.serverSide == false:
+        maskView u8[] = mask
+        try random.bytesTo(maskView)
+    ..
     header := [14]u8
     header[0] = 128 | opcode
     headerCount u64 = 2
     length := payload.countBytes()
     if length <= 125:
-        header[1] = 128 | cast.u64to8(length)
+        header[1] = cast.u64to8(length)
     elif length <= 65535:
-        header[1] = 128 | 126
+        header[1] = 126
         header[2] = cast.u64to8(length >> 8)
         header[3] = cast.u64to8(length)
         headerCount = 4
     else:
-        header[1] = 128 | 127
+        header[1] = 127
         for i u64 = 0 to 8:
             bounded headerCount + i < 14:
                 header[headerCount + i] = cast.u64to8(length >> cast.u64to32((7 - i) * 8))
@@ -431,12 +526,15 @@ Client.sendFrame(opcode u8, payload str) !void:
         ..
         headerCount = 10
     ..
-    for i u64 = 0 to 4:
-        bounded headerCount + i < 14:
-            header[headerCount + i] = mask[i]
+    if this.serverSide == false:
+        header[1] = header[1] | 128
+        for i u64 = 0 to 4:
+            bounded headerCount + i < 14:
+                header[headerCount + i] = mask[i]
+            ..
         ..
+        headerCount = headerCount + 4
     ..
-    headerCount = headerCount + 4
     try writeTransportAll(this, strings.fromPtrNoCopy(slices.toPtr(header), headerCount))
     masked := try strings.alloc(length)
     defer masked.free()
@@ -444,10 +542,20 @@ Client.sendFrame(opcode u8, payload str) !void:
     input := strings.toPtr(payload)
     unsafe:
         for i u64 = 0 to length:
-            output[i] = input[i] ^ mask[i % 4]
+            if this.serverSide:
+                output[i] = input[i]
+            else:
+                output[i] = input[i] ^ mask[i % 4]
+            ..
         ..
     ..
     try writeTransportAll(this, masked)
+..
+
+Client.sendFrameAndFree(opcode u8, payload $str) !void:
+    onerror payload.free()
+    try this.sendFrame(opcode, payload)
+    payload.free()
 ..
 
 Client.sendText(message str) !void:
@@ -474,6 +582,10 @@ Client.write(bytes str) !u64:
     ret bytes.countBytes()
 ..
 
+Client.writeRaw(bytes str) !u64:
+    ret try this.write(bytes)
+..
+
 # Returns a borrowed generic writer view of this client.
 # The client must remain alive and unmoved while the view is used.
 Client.writer() writer.Writer:
@@ -492,7 +604,8 @@ Client.readFrame() !$Message:
     header := [2]u8
     headerView u8[] = header
     try this.readExact(headerView, 2)
-    if (header[0] & 112) != 0 || (header[1] & 128) != 0:
+    masked := (header[1] & 128) != 0
+    if (header[0] & 112) != 0 || masked != this.serverSide:
         throw errors.failure("invalid WebSocket frame flags")
     ..
     final := (header[0] & 128) != 0
@@ -526,10 +639,22 @@ Client.readFrame() !$Message:
     if opcode >= 8 && (final == false || length > 125):
         throw errors.failure("invalid WebSocket control frame")
     ..
+    mask := [4]u8
+    if masked:
+        maskView u8[] = mask
+        try this.readExact(maskView, 4)
+    ..
     payload := try this.readPayload(length)
+    if masked:
+        payloadBytes := strings.toPtr(payload)
+        unsafe:
+            for i u64 = 0 to length:
+                payloadBytes[i] = payloadBytes[i] ^ mask[i % 4]
+            ..
+        ..
+    ..
     if opcode == OPCODE_PING:
-        try this.sendFrame(OPCODE_PONG, payload)
-        payload.free()
+        try this.sendFrameAndFree(OPCODE_PONG, move payload)
         ret try this.readFrame()
     elif opcode == OPCODE_PONG:
         payload.free()
@@ -537,9 +662,10 @@ Client.readFrame() !$Message:
     elif opcode == OPCODE_CLOSE:
         if this.closing == false:
             this.closing = true
-            try this.sendFrame(OPCODE_CLOSE, payload)
+            try this.sendFrameAndFree(OPCODE_CLOSE, move payload)
+        else:
+            payload.free()
         ..
-        payload.free()
         throw errors.endOfFile("WebSocket peer closed the connection")
     elif final == false || opcode == OPCODE_CONTINUATION:
         payload.free()
@@ -621,7 +747,7 @@ destr Message.close() void:
     ..
 ..
 
-destr Client.close() !void:
+Client.shutdown() !void:
     if this.readBufferActive:
         strings.fromPtrNoCopy(this.readBuffer, this.readCount).free()
         this.readBufferActive = false
@@ -631,8 +757,16 @@ destr Client.close() !void:
     ..
     if this.active:
         this.closing = true
-        try this.transport.close()
-        try this.resolver.close()
+        # SAFETY: Client owns these fields and shutdown is only called while
+        # the client is exclusively held by its caller.
+        unsafe:
+            try this.transport.close()
+            try this.resolver.close()
+        ..
         this.active = false
     ..
+..
+
+destr Client.close() !void:
+    try this.shutdown()
 ..

@@ -40,27 +40,22 @@ StableList[T].count() u64:
 # @ownership Consumes value.
 # @complexity O(1) amortized; allocates a page every PAGE_SIZE elements.
 StableList[T].push(value $T) !u64:
-    newLength u64, lengthError error = checked.uAdd(this.length, 1)
-    if lengthError.nok():
-        fg.drop[T](move value)
-        throw lengthError
+    onerror:
+        if this.cleanup != none:
+            this.cleanup(move value)
+        else:
+            fg.drop[T](move value)
+        ..
     ..
+
+    newLength := try checked.uAdd(this.length, 1)
     if this.length % PAGE_SIZE == 0:
-        pageBytes u64, bytesError error = checked.byteCount[T](PAGE_SIZE)
-        if bytesError.nok():
-            fg.drop[T](move value)
-            throw bytesError
-        ..
-        page T*, allocationError error = this.allocator.allocT[T](PAGE_SIZE)
-        if allocationError.nok():
-            fg.drop[T](move value)
-            throw allocationError
-        ..
+        pageBytes := try checked.byteCount[T](PAGE_SIZE)
+        page := try this.allocator.allocT[T](PAGE_SIZE)
         mem.set(page, pageBytes, 0)
         pageSlot u64, pageSlotError error = this.pages.expandRight()
         if pageSlotError.nok():
             this.allocator.free(page)
-            fg.drop[T](move value)
             throw pageSlotError
         ..
         pageSlots T*[] = this.pages.array.view()

@@ -13,7 +13,7 @@ SockAddrIn(
     family u16
     port u16
     addr u32
-    zero u64
+    reserved0 u64
 )
 
 SockAddrIn6(
@@ -119,7 +119,7 @@ fillAddress(endpoint address.Endpoint, storage SockAddrStorage*) !NativeAddress:
         native.family = cast.u64to16(cast.itou(family))
         byte_order.store16(addrof native.port, endpoint.port)
         byte_order.store32(addrof native.addr, endpoint.address.word0)
-        native.zero = 0
+        native.reserved0 = 0
         ret NativeAddress(pointer=native, length=cast.u64to32(sizeof SockAddrIn))
     ..
     native6 SockAddrIn6*

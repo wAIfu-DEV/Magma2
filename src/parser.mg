@@ -35,6 +35,7 @@ Parser(
     errors ls.List[comperr.CompErr],
     moduleSeen bool,
     pendingPublic bool,
+    pendingExportName str,
     pendingGlobal bool,
     pendingConst bool,
     pendingNoCtx bool,
@@ -42,6 +43,7 @@ Parser(
     pendingDefault bool,
     pruneNext bool,
     memberContinuationForbiddenDepth u64,
+    jsonAlias str,
 )
 
 Parser.peek() !tkt.Token:
@@ -62,23 +64,34 @@ Parser.currPos() org.FilePos:
 ..
 
 errorFatal(p Parser*, code str, msg str, help str, pos org.FilePos) !void:
+    if p.file.collectDiagnostics:
+        try p.file.addFrontendDiagnostic(code, msg, help, 1, pos)
+    ..
     p.errors.pushRight(comperr.CompErr(
         sev=comperr.Severity.ERROR, code=code, msg=msg, help=help,
-        file=p.file, org=org.Origin(filePath=p.file.path, position=pos),
+        file=p.file, org=org.Origin(filePath=p.file.path, position=pos), spanLength=0, hasSourceSpan=false, sourceStart=0, sourceEnd=0,
         relatedFile=none, relatedPos=org.FilePos(line=0, column=0),
+        relatedMore=none,
     ))
     throw msg
 ..
 
 nonFatalError(p Parser*, code str, msg str, help str, pos org.FilePos) !void:
+    if p.file.collectDiagnostics:
+        try p.file.addFrontendDiagnostic(code, msg, help, 1, pos)
+    ..
     try p.errors.pushRight(comperr.CompErr(
         sev=comperr.Severity.ERROR, code=code, msg=msg, help=help,
-        file=p.file, org=org.Origin(filePath=p.file.path, position=pos),
+        file=p.file, org=org.Origin(filePath=p.file.path, position=pos), spanLength=0, hasSourceSpan=false, sourceStart=0, sourceEnd=0,
         relatedFile=none, relatedPos=org.FilePos(line=0, column=0),
+        relatedMore=none,
     ))
 ..
 
 printErrors(p Parser*) !void:
+    if p.file.collectDiagnostics:
+        ret
+    ..
     w := try gl.startLog(log.LogLevel.DEBUG)
     defer w.end()
 
@@ -100,6 +113,25 @@ ensureKwType(p Parser*, tk tkt.Token, type tkt.KwType, msg str, help str) !void:
     if tk.kwType != type:
         try errorFatal(p, "UNEXPECTED_KEYW", msg, help, tk.pos)
     ..
+..
+
+validExportSymbol(name str) bool:
+    if name.countBytes() == 0:
+        ret false
+    ..
+    for index := 0 to name.countBytes():
+        byte := strgs.byteAt(name, index)
+        isLetter := (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        isDigit := byte >= 48 && byte <= 57
+        if index == 0:
+            if not isLetter && byte != 95:
+                ret false
+            ..
+        elif not isLetter && not isDigit && byte != 95:
+            ret false
+        ..
+    ..
+    ret true
 ..
 
 isNameToken(tk tkt.Token) bool:
@@ -355,13 +387,13 @@ consumeListSeparators(p Parser*, end tkt.KwType) !void:
 ..
 
 makeExpr(p Parser*, value nt.Expr) !nt.Expr*:
-    id := try p.file.astNodes.push(value.proto[nt.Node]())
+    id := try p.file.astNodes.push(try value.proto[nt.Node]())
     node := try p.file.astNodes.get(id)
     ret try node.implBorrow[nt.Expr]()
 ..
 
 makeType(p Parser*, value nt.Type) !nt.Type*:
-    id := try p.file.astNodes.push(value.proto[nt.Node]())
+    id := try p.file.astNodes.push(try value.proto[nt.Node]())
     node := try p.file.astNodes.get(id)
     ret try node.implBorrow[nt.Type]()
 ..
@@ -481,43 +513,49 @@ copyImplementedTypes(source nt.NodeArray[nt.Type*]) !$nt.NodeArray[nt.Type*]:
 ..
 
 makeStmt(p Parser*, value nt.Stmt) !nt.Stmt*:
-    id := try p.file.astNodes.push(value.proto[nt.Node]())
+    id := try p.file.astNodes.push(try value.proto[nt.Node]())
     node := try p.file.astNodes.get(id)
     ret try node.implBorrow[nt.Stmt]()
 ..
 
 makeGlStmt(p Parser*, value nt.GlobalStmt) !nt.GlobalStmt*:
-    id := try p.file.astNodes.push(value.proto[nt.Node]())
+    id := try p.file.astNodes.push(try value.proto[nt.Node]())
     node := try p.file.astNodes.get(id)
     ret try node.implBorrow[nt.GlobalStmt]()
 ..
 
 makeName(p Parser*, value nt.Name) !nt.Name*:
-    id := try p.file.astNodes.push(value.proto[nt.Node]())
+    id := try p.file.astNodes.push(try value.proto[nt.Node]())
     node := try p.file.astNodes.get(id)
     ret try node.implBorrow[nt.Name]()
 ..
 
 makeLiteral(p Parser*, value nt.Literal) !nt.Literal*:
-    id := try p.file.astNodes.push(value.proto[nt.Node]())
+    id := try p.file.astNodes.push(try value.proto[nt.Node]())
     node := try p.file.astNodes.get(id)
     ret try node.implBorrow[nt.Literal]()
 ..
 
-makeHeader(p Parser*, value nt.Header) !nt.Header*:
-    id := try p.file.astNodes.push(value.proto[nt.Node]())
+makeHeader(p Parser*, name str, fields $nt.NodeArray[nt.Expr*], kind nt.HeaderKind) !nt.Header*:
+    id := try p.file.astNodes.push(try nt.Header(
+        decl=none,
+        scope=none,
+        name=name,
+        fields=move fields,
+        kind=move kind,
+    ).proto[nt.Node]())
     node := try p.file.astNodes.get(id)
     ret try node.implBorrow[nt.Header]()
 ..
 
 makeMatchCase(p Parser*, value nt.MatchCase) !nt.MatchCase*:
-    id := try p.file.astNodes.push(value.proto[nt.Node]())
+    id := try p.file.astNodes.push(try value.proto[nt.Node]())
     node := try p.file.astNodes.get(id)
     ret try node.implBorrow[nt.MatchCase]()
 ..
 
 makeProtoMethod(p Parser*, value nt.ProtoMethod) !nt.ProtoMethod*:
-    id := try p.file.astNodes.push(value.proto[nt.Node]())
+    id := try p.file.astNodes.push(try value.proto[nt.Node]())
     node := try p.file.astNodes.get(id)
     ret try node.implBorrow[nt.ProtoMethod]()
 ..
@@ -550,6 +588,45 @@ binaryPrecedence(t tkt.Token) u8:
     ret 0
 ..
 
+callTargetToken(p Parser*, fallback tkt.Token) !tkt.Token:
+    if p.idx > 0:
+        previous := try p.file.tokens.get(p.idx - 1)
+        if isNameToken(previous):
+            ret previous
+        ..
+    ..
+    ret fallback
+..
+
+parseMemberAccess(p Parser*, owner nt.Expr*, dot tkt.Token) !nt.Expr*:
+    p.consume()
+    member nt.Expr* = none
+    span := nt.SourceSpan(sourceStart=dot.sourceEnd, sourceEnd=dot.sourceEnd)
+    diagnosticPos := org.FilePos(line=dot.pos.line, column=dot.pos.column + 1)
+    recoverable := p.idx >= p.file.tokens.count()
+    if not recoverable:
+        token := try p.peek()
+        if token.type == tkt.TkType.NAME:
+            p.consume()
+            member = try makeExpr(p, nt.Expr.Named(type=none, name=token.repr, decl=none, category=nt.ValueCategory.Unresolved, sourcePos=token.pos))
+            span = nt.SourceSpan(sourceStart=token.sourceStart, sourceEnd=token.sourceEnd)
+        else:
+            diagnosticPos = token.pos
+            recoverable = token.kwType == tkt.KwType.PAREN_CL || token.kwType == tkt.KwType.BRACK_CL || token.kwType == tkt.KwType.BRACE_CL || token.kwType == tkt.KwType.COMMA || token.kwType == tkt.KwType.NEWLINE
+        ..
+    ..
+
+    if member == none:
+        if not p.file.collectDiagnostics || not recoverable:
+            try errorFatal(p, "UNEXPECTED_TOK", "expected member name after '.'", "expected: <name>", diagnosticPos)
+        ..
+        # The delimiter belongs to the enclosing expression.
+        try p.file.addFrontendDiagnostic("UNEXPECTED_TOK", "expected member name after '.'", "expected: <name>", 1, diagnosticPos)
+        member = try makeExpr(p, nt.Expr.Empty())
+    ..
+    ret try makeExpr(p, nt.Expr.MemberAccess(type=none, owner=owner, member=member, category=nt.ValueCategory.Unresolved, isProtoMethod=false, dotEnd=dot.sourceEnd, memberSpan=span, memberCandidates=nt.emptyNodeArray[nt.MemberCandidate]()))
+..
+
 parseExpression(p Parser*, minPrec u8) !nt.Expr*:
     left := try parseExprPrefix(p)
 
@@ -576,14 +653,7 @@ parseExpression(p Parser*, minPrec u8) !nt.Expr*:
             if 90 < minPrec:
                 ret left
             ..
-            p.consume()
-            memberTk := try p.peek()
-            if memberTk.type != tkt.TkType.NAME:
-                try errorFatal(p, "UNEXPECTED_TOK", "expected member name after '.'", "expected: <name>", memberTk.pos)
-            ..
-            p.consume()
-            member := try makeExpr(p, nt.Expr.Named(type=none, name=memberTk.repr, decl=none, category=nt.ValueCategory.Unresolved, sourcePos=memberTk.pos))
-            left = try makeExpr(p, nt.Expr.MemberAccess(type=none, owner=left, member=member, category=nt.ValueCategory.Unresolved, isProtoMethod=false))
+            left = try parseMemberAccess(p, left, op)
             continue
         ..
         # Calls are postfix operations too. The callee may be a name or a
@@ -592,7 +662,9 @@ parseExpression(p Parser*, minPrec u8) !nt.Expr*:
             if 90 < minPrec:
                 ret left
             ..
-            args := try parseCallArgs(p)
+            targetToken := try callTargetToken(p, op)
+            argumentSpans := nt.emptyNodeArray[nt.SourceSpan]()
+            args := try parseCallArgs(p, addrof argumentSpans)
             # every calls are parsed as indirect calls for now
             # later steps will reveal if a call is direct or indirect
             # this will be very useful when it comes to LLVM lowering
@@ -600,7 +672,7 @@ parseExpression(p Parser*, minPrec u8) !nt.Expr*:
             # what we call is a global name (classical function)
             # or a pointer to a function
             left = try makeExpr(p, nt.Expr.IndirectCall(
-                type=none, owner=left, args=move args, typeArgs=nt.emptyTypeArray(), sourcePos=op.pos,
+                type=none, owner=left, args=move args, argumentSpans=move argumentSpans, typeArgs=nt.emptyTypeArray(), sourcePos=targetToken.pos, sourceStart=targetToken.sourceStart, sourceEnd=targetToken.sourceEnd,
                 callKind=nt.CallKind.Unresolved, target=none,
             ))
             continue
@@ -632,9 +704,11 @@ parseExpression(p Parser*, minPrec u8) !nt.Expr*:
                 ..
             ..
             if genericCall:
+                targetToken := try callTargetToken(p, op)
                 typeArgs := try parseTemplateArgs(p)
-                args := try parseCallArgs(p)
-                left = try makeExpr(p, nt.Expr.TemplatedIndirectCall(type=none, owner=left, args=move args, typeArgs=move typeArgs, sourcePos=op.pos, callKind=nt.CallKind.Unresolved, target=none))
+                argumentSpans := nt.emptyNodeArray[nt.SourceSpan]()
+                args := try parseCallArgs(p, addrof argumentSpans)
+                left = try makeExpr(p, nt.Expr.TemplatedIndirectCall(type=none, owner=left, args=move args, argumentSpans=move argumentSpans, typeArgs=move typeArgs, sourcePos=targetToken.pos, sourceStart=targetToken.sourceStart, sourceEnd=targetToken.sourceEnd, callKind=nt.CallKind.Unresolved, target=none))
                 continue
             ..
             if genericReference:
@@ -664,12 +738,12 @@ parseExpression(p Parser*, minPrec u8) !nt.Expr*:
         if op.kwType == tkt.KwType.EQUAL || op.kwType == tkt.KwType.INFER:
             left = try makeExpr(p, nt.Expr.Assign(type=none, assignee=left, expr=right, sourcePos=op.pos, resolvedFieldIndex=0, hasResolvedFieldIndex=false))
         else:
-            left = try makeExpr(p, nt.Expr.Binary(type=none, op=cast.u64to8(op.kwType), left=left, right=right, protoEquality=false, stringEquality=false, floatingPoint=false, unsignedOperation=false))
+            left = try makeExpr(p, nt.Expr.Binary(type=none, op=cast.u64to8(op.kwType), left=left, right=right, sourcePos=op.pos, protoEquality=false, stringEquality=false, floatingPoint=false, unsignedOperation=false))
         ..
     ..
 ..
 
-parseCallArgs(p Parser*) !$nt.NodeArray[nt.Expr*]:
+parseCallArgs(p Parser*, argumentSpans nt.NodeArray[nt.SourceSpan]*) !$nt.NodeArray[nt.Expr*]:
     opening := try p.peek()
     try ensureKwType(p, opening, tkt.KwType.PAREN_OP, "expected opening parenthesis for call", "expected: (")
     p.consume()
@@ -696,8 +770,11 @@ parseCallArgs(p Parser*) !$nt.NodeArray[nt.Expr*]:
             if t.kwType == tkt.KwType.PAREN_CL:
                 break
             ..
+            argumentStart := try p.file.tokens.get(p.idx)
             value := try parseExpression(p, 0)
+            argumentEnd := try p.file.tokens.get(p.idx - 1)
             try values.pushRight(ctx.alloc, value)
+            try argumentSpans.pushRight(ctx.alloc, nt.SourceSpan(sourceStart=argumentStart.sourceStart, sourceEnd=argumentEnd.sourceEnd))
 
             t = try p.peek()
             if t.kwType == tkt.KwType.PAREN_CL:
@@ -741,7 +818,9 @@ parseLiteral(p Parser*) !nt.Expr*:
     p.consume()
 
     lit nt.Literal = nt.Literal.Number(value=t.repr)
-    if t.type == tkt.TkType.LIT_STR:
+    if t.type == tkt.TkType.LIT_NUM && t.repr.countBytes() > 3 && strgs.byteAt(t.repr, 0) == 117 && strgs.byteAt(t.repr, 1) == 48 && (strgs.byteAt(t.repr, 2) == 120 || strgs.byteAt(t.repr, 2) == 88):
+        lit = nt.Literal.HexNumber(value=t.repr)
+    elif t.type == tkt.TkType.LIT_STR:
         lit = nt.Literal.String(value=t.repr)
     elif t.type == tkt.TkType.LIT_BOOL:
         lit = nt.Literal.Boolean(value=t.repr == "true")
@@ -753,11 +832,244 @@ parseLiteral(p Parser*) !nt.Expr*:
         lit = nt.Literal.Char32(value=t.repr)
     ..
     litPtr := try makeLiteral(p, lit)
-    ret try makeExpr(p, nt.Expr.Literal(type=none, literal=litPtr))
+    ret try makeExpr(p, nt.Expr.Literal(type=none, literal=litPtr, sourcePos=t.pos, sourceStart=t.sourceStart, sourceEnd=t.sourceEnd))
+..
+
+jsonCall(p Parser*, method str, arguments $nt.NodeArray[nt.Expr*], pos org.FilePos) !nt.Expr*:
+    owner := try makeExpr(p, nt.Expr.Named(type=none, name=p.jsonAlias, decl=none, category=nt.ValueCategory.Unresolved, sourcePos=pos))
+    member := try makeExpr(p, nt.Expr.Named(type=none, name=method, decl=none, category=nt.ValueCategory.Unresolved, sourcePos=pos))
+    callee := try makeExpr(p, nt.Expr.MemberAccess(type=none, owner=owner, member=member, category=nt.ValueCategory.Unresolved, isProtoMethod=false, dotEnd=0, memberSpan=nt.SourceSpan(sourceStart=0, sourceEnd=0), memberCandidates=nt.emptyNodeArray[nt.MemberCandidate]()))
+    ret try makeExpr(p, nt.Expr.IndirectCall(type=none, owner=callee, args=move arguments, argumentSpans=nt.emptyNodeArray[nt.SourceSpan](), typeArgs=nt.emptyTypeArray(), sourcePos=pos, sourceStart=0, sourceEnd=0, callKind=nt.CallKind.Unresolved, target=none))
+..
+
+jsonCall0(p Parser*, method str, pos org.FilePos) !nt.Expr*:
+    ret try jsonCall(p, method, nt.emptyExpressionArray(), pos)
+..
+
+jsonTry(p Parser*, expression nt.Expr*, pos org.FilePos) !nt.Expr*:
+    ret try makeExpr(p, nt.Expr.Try(type=none, call=expression, sourcePos=pos, sourceStart=0, sourceEnd=0))
+..
+
+jsonStringExpr(p Parser*, value str) !nt.Expr*:
+    try p.file.syntheticStrings.pushRight(try strgs.copy(value))
+    literal := try makeLiteral(p, nt.Literal.String(value=value))
+    ret try makeExpr(p, nt.Expr.Literal(type=none, literal=literal, sourcePos=org.FilePos(line=0, column=0), sourceStart=0, sourceEnd=0))
+..
+
+jsonHasDecimal(value str) bool:
+    for i := 0 to value.countBytes():
+        if strgs.byteAt(value, i) == 46:
+            ret true
+        ..
+    ..
+    ret false
+..
+
+parseJsonValue(p Parser*, nested bool) !nt.Expr*:
+    t := try p.peek()
+    if t.kwType == tkt.KwType.BRACE_OP:
+        expression := try parseJsonObject(p)
+        if nested:
+            ret try jsonTry(p, expression, t.pos)
+        ..
+        ret expression
+    ..
+    if t.kwType == tkt.KwType.BRACK_OP:
+        expression := try parseJsonArray(p)
+        if nested:
+            ret try jsonTry(p, expression, t.pos)
+        ..
+        ret expression
+    ..
+    if t.kwType == tkt.KwType.MINUS && p.idx + 1 < p.file.tokens.count():
+        numberToken := try p.file.tokens.get(p.idx + 1)
+        if numberToken.type == tkt.TkType.LIT_NUM:
+            expression := try parseExpression(p, 0)
+            args := nt.emptyExpressionArray()
+            try args.pushRight(ctx.alloc, expression)
+            method := "numberInt"
+            if jsonHasDecimal(numberToken.repr):
+                method = "numberFloat"
+            ..
+            ret try jsonCall(p, method, move args, t.pos)
+        ..
+    ..
+    if t.type == tkt.TkType.LIT_STR || t.kwType == tkt.KwType.TRUE || t.kwType == tkt.KwType.FALSE || t.kwType == tkt.KwType.NONE_LIT || t.type == tkt.TkType.LIT_NUM:
+        literal nt.Expr*
+        if t.kwType == tkt.KwType.TRUE || t.kwType == tkt.KwType.FALSE || t.kwType == tkt.KwType.NONE_LIT:
+            p.consume()
+            value nt.Literal
+            if t.kwType == tkt.KwType.TRUE:
+                value = nt.Literal.Boolean(value=true)
+            elif t.kwType == tkt.KwType.FALSE:
+                value = nt.Literal.Boolean(value=false)
+            else:
+                value = nt.Literal.None()
+            ..
+            literalNode := try makeLiteral(p, value)
+            literal = try makeExpr(p, nt.Expr.Literal(type=none, literal=literalNode, sourcePos=t.pos, sourceStart=t.sourceStart, sourceEnd=t.sourceEnd))
+        else:
+            literal = try parseLiteral(p)
+        ..
+        local nt.Expr
+        unsafe:
+            local = *literal
+        ..
+        match local as expression:
+        case nt.Expr.Literal:
+            literalValue := nt.loadLiteralNode(expression.literal)
+            match literalValue as value:
+            case nt.Literal.String:
+                args := nt.emptyExpressionArray()
+                try args.pushRight(ctx.alloc, literal)
+                stringValue := try jsonCall(p, "string", move args, t.pos)
+                if nested:
+                    ret try jsonTry(p, stringValue, t.pos)
+                ..
+                ret stringValue
+            case nt.Literal.Boolean:
+                args := nt.emptyExpressionArray()
+                try args.pushRight(ctx.alloc, literal)
+                ret try jsonCall(p, "bool", move args, t.pos)
+            case nt.Literal.None:
+                ret try jsonCall0(p, "null", t.pos)
+            case nt.Literal.Number:
+                args := nt.emptyExpressionArray()
+                try args.pushRight(ctx.alloc, literal)
+                method := "numberInt"
+                if jsonHasDecimal(value.value):
+                    method = "numberFloat"
+                ..
+                ret try jsonCall(p, method, move args, t.pos)
+            else:
+                ret literal
+            ..
+        else:
+            ret literal
+        ..
+    ..
+    # Non-literal expressions are expected to already have type json.Value.
+    ret try parseExpression(p, 0)
+..
+
+parseJsonObject(p Parser*) !nt.Expr*:
+    opening := try p.peek()
+    p.consume()
+    result := try jsonCall0(p, "object", opening.pos)
+    try consumeNewLines(p)
+    next := try p.peek()
+    if next.kwType == tkt.KwType.BRACE_CL:
+        p.consume()
+        ret result
+    ..
+    loop true:
+        key := try p.peek()
+        if key.type != tkt.TkType.NAME && key.type != tkt.TkType.LIT_STR:
+            try errorFatal(p, "JSON_OBJECT_KEY", "invalid JSON object key", "use an identifier or string key", key.pos)
+        ..
+        p.consume()
+        fieldValue nt.Expr*
+        separator := try p.peek()
+        if separator.kwType == tkt.KwType.COLON:
+            p.consume()
+            try consumeNewLines(p)
+            fieldValue = try parseJsonValue(p, true)
+        elif key.type == tkt.TkType.NAME:
+            shorthand := try makeExpr(p, nt.Expr.Named(type=none, name=key.repr, decl=none, category=nt.ValueCategory.Unresolved, sourcePos=key.pos))
+            fieldValue = try makeExpr(p, nt.Expr.Move(type=none, operand=shorthand))
+        else:
+            try errorFatal(p, "JSON_OBJECT_VALUE", "quoted JSON key requires a value", "expected ':' and a JSON value", separator.pos)
+        ..
+        args := nt.emptyExpressionArray()
+        try args.pushRight(ctx.alloc, try jsonTry(p, result, key.pos))
+        try args.pushRight(ctx.alloc, try jsonStringExpr(p, key.repr))
+        try args.pushRight(ctx.alloc, fieldValue)
+        result = try jsonCall(p, "objectWith", move args, key.pos)
+        separator = try p.peek()
+        if separator.kwType == tkt.KwType.COMMA:
+            p.consume()
+            try consumeNewLines(p)
+            separator = try p.peek()
+            if separator.kwType == tkt.KwType.BRACE_CL:
+                p.consume()
+                break
+            ..
+            continue
+        elif separator.kwType == tkt.KwType.NEWLINE:
+            try consumeNewLines(p)
+            separator = try p.peek()
+            if separator.kwType == tkt.KwType.BRACE_CL:
+                p.consume()
+                break
+            ..
+            continue
+        elif separator.kwType == tkt.KwType.BRACE_CL:
+            p.consume()
+            break
+        else:
+            try errorFatal(p, "JSON_OBJECT_DELIMITER", "JSON object entries must be separated", "expected ',' or '}'", separator.pos)
+        ..
+    ..
+    ret result
+..
+
+parseJsonArray(p Parser*) !nt.Expr*:
+    opening := try p.peek()
+    p.consume()
+    result := try jsonCall0(p, "array", opening.pos)
+    try consumeNewLines(p)
+    next := try p.peek()
+    if next.kwType == tkt.KwType.BRACK_CL:
+        p.consume()
+        ret result
+    ..
+    loop true:
+        item := try parseJsonValue(p, true)
+        args := nt.emptyExpressionArray()
+        try args.pushRight(ctx.alloc, try jsonTry(p, result, opening.pos))
+        try args.pushRight(ctx.alloc, item)
+        result = try jsonCall(p, "arrayWith", move args, opening.pos)
+        separator := try p.peek()
+        if separator.kwType == tkt.KwType.COMMA:
+            p.consume()
+            try consumeNewLines(p)
+            separator = try p.peek()
+            if separator.kwType == tkt.KwType.BRACK_CL:
+                p.consume()
+                break
+            ..
+            continue
+        elif separator.kwType == tkt.KwType.NEWLINE:
+            try consumeNewLines(p)
+            separator = try p.peek()
+            if separator.kwType == tkt.KwType.BRACK_CL:
+                p.consume()
+                break
+            ..
+            continue
+        elif separator.kwType == tkt.KwType.BRACK_CL:
+            p.consume()
+            break
+        else:
+            try errorFatal(p, "JSON_ARRAY_DELIMITER", "JSON array items must be separated", "expected ',' or ']'", separator.pos)
+        ..
+    ..
+    ret result
 ..
 
 parseExprPrefix(p Parser*) !nt.Expr*:
     t := try p.peek()
+
+    if t.type == tkt.TkType.NAME && t.repr == "json" && p.idx + 1 < p.file.tokens.count():
+        following := try p.file.tokens.get(p.idx + 1)
+        if following.kwType == tkt.KwType.BRACE_OP || following.kwType == tkt.KwType.BRACK_OP || following.kwType == tkt.KwType.TRUE || following.kwType == tkt.KwType.FALSE || following.kwType == tkt.KwType.NONE_LIT || following.kwType == tkt.KwType.MINUS || following.type == tkt.TkType.LIT_STR || following.type == tkt.TkType.LIT_NUM:
+            if p.jsonAlias == "":
+                try errorFatal(p, "JSON_IMPORT", "JSON literals require the standard JSON module to be imported", "add: use \"std:json\" as <alias>", t.pos)
+            ..
+            p.consume()
+            ret try parseJsonValue(p, false)
+        ..
+    ..
 
     if t.kwType == tkt.KwType.ZERO:
         p.consume()
@@ -775,7 +1087,7 @@ parseExprPrefix(p Parser*) !nt.Expr*:
             literal = nt.Literal.None()
         ..
         literalPtr := try makeLiteral(p, literal)
-        ret try makeExpr(p, nt.Expr.Literal(type=none, literal=literalPtr))
+        ret try makeExpr(p, nt.Expr.Literal(type=none, literal=literalPtr, sourcePos=t.pos, sourceStart=t.sourceStart, sourceEnd=t.sourceEnd))
     ..
 
     if t.kwType == tkt.KwType.AT:
@@ -909,14 +1221,15 @@ parseExprPrefix(p Parser*) !nt.Expr*:
     if t.kwType == tkt.KwType.TRY:
         p.consume()
         call := try parseExpression(p, 80)
-        ret try makeExpr(p, nt.Expr.Try(type=none, call=call))
+        ret try makeExpr(p, nt.Expr.Try(type=none, call=call, sourcePos=t.pos, sourceStart=t.sourceStart, sourceEnd=t.sourceEnd))
     ..
 
     if t.kwType == tkt.KwType.DOT:
         p.consume()
         variant := try p.peek()
         if variant.kwType == tkt.KwType.PAREN_OP:
-            args := try parseCallArgs(p)
+            argumentSpans := nt.emptyNodeArray[nt.SourceSpan]()
+            args := try parseCallArgs(p, addrof argumentSpans)
             ret try makeExpr(p, nt.Expr.InferredStructConstructor(type=none, decl=none, args=move args, sourcePos=t.pos))
         ..
         if variant.type != tkt.TkType.NAME:
@@ -939,6 +1252,12 @@ parseExprPrefix(p Parser*) !nt.Expr*:
 
     if t.type >= tkt.TkType.LIT_STR && t.type <= tkt.TkType.LIT_CHAR32:
         ret try parseLiteral(p)
+    ..
+
+    if t.type == tkt.TkType.KEYWORD && t.kwType == tkt.KwType.TYPEINFO:
+        p.consume()
+        operandType := try parseType(p)
+        ret try makeExpr(p, nt.Expr.TypeInfo(type=none, operand=operandType))
     ..
 
     if t.type == tkt.TkType.KEYWORD && t.kwType == tkt.KwType.SIZEOF:
@@ -1120,7 +1439,7 @@ parseHeader(p Parser*, name str) !nt.Header*:
     ..
 
     fields := try parseTypedArgList(p)
-    ret try makeHeader(p, nt.Header(decl=none, scope=none, name=name, fields=move fields, kind=move kind))
+    ret try makeHeader(p, name, move fields, move kind)
 ..
 
 headerIsTemplated(header nt.Header*) bool:
@@ -1655,6 +1974,40 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
         p.consume()
         directive := try p.peek()
         try ensureTkType(p, directive, tkt.TkType.NAME, "expected compiler directive name", "expected: @platform(\"linux\")")
+        if directive.repr == "export_name":
+            if p.pendingExportName != "":
+                try errorFatal(p, "EXPORT_NAME_DUPLICATE", "duplicate export_name directive", "a function can have only one native export name", directive.pos)
+            ..
+            p.consume()
+            opening := try p.peek()
+            try ensureKwType(p, opening, tkt.KwType.PAREN_OP, "expected '(' after export_name", "expected: @export_name(\"symbol\")")
+            p.consume()
+            symbol := try p.peek()
+            try ensureTkType(p, symbol, tkt.TkType.LIT_STR, "expected native export symbol name", "expected a string literal")
+            if not validExportSymbol(symbol.repr):
+                try errorFatal(p, "EXPORT_NAME_SYMBOL", "invalid native export symbol name", "use a C identifier containing letters, digits, and underscores", symbol.pos)
+            ..
+            p.pendingExportName = symbol.repr
+            p.consume()
+            delimiter := try p.peek()
+            if delimiter.kwType == tkt.KwType.COMMA:
+                p.consume()
+                abi := try p.peek()
+                try ensureTkType(p, abi, tkt.TkType.LIT_STR, "expected ABI name after export symbol", "currently supported ABI: \"C\"")
+                if abi.repr != "C":
+                    try errorFatal(p, "EXPORT_NAME_ABI", "unsupported native export ABI", "currently supported ABI: \"C\"", abi.pos)
+                ..
+                p.consume()
+            ..
+            closing := try p.peek()
+            try ensureKwType(p, closing, tkt.KwType.PAREN_CL, "expected ')' after export_name symbol", "expected: )")
+            p.consume()
+            newline := try p.peek()
+            if newline.kwType == tkt.KwType.NEWLINE:
+                p.consume()
+            ..
+            ret try parseGlobalStmt(p)
+        ..
         if directive.repr != "platform":
             try errorFatal(p, "COMPILER_DIRECTIVE", "unsupported module directive", "currently supported: @platform", directive.pos)
         ..
@@ -1694,12 +2047,14 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
 
     if t.type == tkt.TkType.NAME: # could be either header or module-scoped vardef
         isPublic := p.pendingPublic
+        exportName := p.pendingExportName
         isGlobal := p.pendingGlobal
         isConst := p.pendingConst
         noContext := p.pendingNoCtx
         isDestructor := p.pendingDestructor
         isDefaultDestructor := p.pendingDefault
         p.pendingPublic = false
+        p.pendingExportName = ""
         p.pendingGlobal = false
         p.pendingConst = false
         p.pendingNoCtx = false
@@ -1823,6 +2178,9 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
 
         match localName as n:
         case nt.Name.Composite:
+            if exportName != "":
+                try errorFatal(p, "EXPORT_NAME_METHOD", "export_name can only modify a module-level function", "export a module-level function instead", namePos)
+            ..
             if isGlobal || isConst:
                 try errorFatal(p, "METHOD_MODIFIER", "global and const cannot modify a method", "", namePos)
             ..
@@ -1840,6 +2198,11 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
                 try errorFatal(p, "METHOD_HEADER", "expected method argument list", "expected: Owner.method(args)", t.pos)
             ..
             header := try parseHeader(p, methodName)
+            if isDefaultDestructor:
+                if header.fields.count() != 0 || (try headerTypeParamDecls(header)).count() != 0:
+                    try errorFatal(p, "DEFAULT_DESTRUCTOR", "a default destructor cannot declare arguments or type parameters", "declare the default destructor with an empty argument list", namePos)
+                ..
+            ..
             oldScope := p.scope
             if genericOwnerType != none:
                 ownerDeclaration, ownerLookupErr := p.module.getDeclFromName(ownerName)
@@ -1884,7 +2247,7 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             # A concrete implementation declaration defines the type named
             # here and records its implemented prototypes on that declaration.
             if t.type == tkt.TkType.NAME && t.repr == "impl":
-                if isGlobal || isConst || noContext || isDestructor:
+                if isGlobal || isConst || noContext || isDestructor || exportName != "":
                     try errorFatal(p, "STRUCT_MODIFIER", "invalid modifier on implementation declaration", "implementation declarations define a type", namePos)
                 ..
                 p.consume()
@@ -1925,6 +2288,12 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
 
                     # no newline after header => function
                     # ex: name(args T) T2 <- you are here
+                    if exportName != "" && not noContext:
+                        try errorFatal(p, "EXPORT_NAME_CONTEXT", "exported functions must be declared noctx", "use 'noctx name(...) ReturnType:' so the native export has no hidden context argument", namePos)
+                    ..
+                    if exportName != "" && headerIsTemplated(header):
+                        try errorFatal(p, "EXPORT_NAME_GENERIC", "generic functions cannot be native exports", "export a concrete non-generic function", namePos)
+                    ..
                     oldScope := p.scope
                     try registerHeaderArgs(p, header, decl.ScopeKind.Function())
                     retType := try parseType(p)
@@ -1933,13 +2302,14 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
                     registered := try registerParsedDecl(p, nameStr, decl.DeclKind.Function(name=nameStr, returnType=retType, args=try headerDecls(header), typeParams=try headerTypeParamDecls(header)), namePos)
                     registered.declType = try makeFunctionDeclType(p, header, retType, noContext)
                     registered.isPublic = isPublic
+                    registered.exportName = exportName
                     registered.sourceHeader = header
                     registered.sourceBody = body
                     header.decl = registered
                     ret try makeGlStmt(p, nt.GlobalStmt.Function(header=header, retType=retType, body=body, isPublic=isPublic, noContext=noContext, isDestructor=false))
                 else:
-                    if noContext:
-                        try errorFatal(p, "STRUCT_MODIFIER", "noctx cannot modify a struct", "", namePos)
+                    if noContext || exportName != "":
+                        try errorFatal(p, "STRUCT_MODIFIER", "noctx and export_name cannot modify a struct", "", namePos)
                     ..
                     # a struct is just a header without body
                     try registerHeaderFields(p, header)
@@ -1952,8 +2322,8 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
                     ret try makeGlStmt(p, nt.GlobalStmt.Struct(header=header, implements=newImplementedTypes(), isPublic=isPublic))
                 ..
             else:
-                if noContext || isDestructor || isDefaultDestructor:
-                    try errorFatal(p, "VARIABLE_MODIFIER", "noctx and destr cannot modify a variable", "", namePos)
+                if noContext || isDestructor || isDefaultDestructor || exportName != "":
+                    try errorFatal(p, "VARIABLE_MODIFIER", "noctx, destr, and export_name cannot modify a variable", "", namePos)
                 ..
                 varType nt.Type* = none
                 initializer nt.Expr* = none
@@ -1992,6 +2362,10 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             ret none
         ..
         if t.kwType == tkt.KwType.USE:
+            if p.pendingExportName != "":
+                try nonFatalError(p, "USE_MODIFIER", "export_name cannot modify a use directive", "apply it to a module-level function", t.pos)
+                p.pendingExportName = ""
+            ..
             isPublic := p.pendingPublic
             p.pendingPublic = false
             try parseUseDecl(p, isPublic, p.pruneNext)
@@ -2002,9 +2376,10 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             if p.moduleSeen:
                 try nonFatalError(p, "DUPLICATE_MODULE", "duplicate module declaration", "only one module declaration is allowed", t.pos)
             ..
-            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
+            if p.pendingPublic || p.pendingExportName != "" || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try nonFatalError(p, "MODULE_MODIFIER", "modifiers cannot be applied to module declarations", "", t.pos)
                 p.pendingPublic = false
+                p.pendingExportName = ""
                 p.pendingGlobal = false
                 p.pendingConst = false
                 p.pendingNoCtx = false
@@ -2066,9 +2441,10 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
                 try nonFatalError(p, "LINK_LIBRARY", "native library name cannot be empty", "", library.pos)
             ..
             p.consume()
-            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
+            if p.pendingPublic || p.pendingExportName != "" || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try nonFatalError(p, "LINK_MODIFIER", "modifiers cannot be applied to link directives", "", t.pos)
                 p.pendingPublic = false
+                p.pendingExportName = ""
                 p.pendingGlobal = false
                 p.pendingConst = false
                 p.pendingNoCtx = false
@@ -2109,9 +2485,10 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
                 p.pendingDefault = false
                 ret none
             ..
-            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
+            if p.pendingPublic || p.pendingExportName != "" || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try nonFatalError(p, "BUNDLE_MODIFIER", "modifiers cannot be applied to bundle directives", "", t.pos)
                 p.pendingPublic = false
+                p.pendingExportName = ""
                 p.pendingGlobal = false
                 p.pendingConst = false
                 p.pendingNoCtx = false
@@ -2187,8 +2564,8 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             p.pendingDefault = true
             ret try parseGlobalStmt(p)
         elif t.kwType == tkt.KwType.ALIAS:
-            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
-                try errorFatal(p, "ALIAS_MODIFIER", "global, const, noctx, and destr cannot modify an alias", "", t.pos)
+            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault || p.pendingExportName != "":
+                try errorFatal(p, "ALIAS_MODIFIER", "global, const, noctx, destr, and export_name cannot modify an alias", "", t.pos)
             ..
             p.consume()
             aliasName := try parseNameSimple(p)
@@ -2203,18 +2580,18 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             registered.isPublic = isPublic
             ret try makeGlStmt(p, nt.GlobalStmt.Alias(id=registered.id, name=try makeName(p, nt.Name.Simple(name=aliasName)), type=aliasType, isPublic=isPublic))
         elif t.kwType == tkt.KwType.UNION:
-            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
-                try errorFatal(p, "UNION_MODIFIER", "global and const cannot modify a union", "", t.pos)
+            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault || p.pendingExportName != "":
+                try errorFatal(p, "UNION_MODIFIER", "export_name cannot modify a union", "", t.pos)
             ..
             ret try parseUnionDecl(p)
         elif t.kwType == tkt.KwType.ENUM:
-            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
-                try errorFatal(p, "ENUM_MODIFIER", "global and const cannot modify an enum", "", t.pos)
+            if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault || p.pendingExportName != "":
+                try errorFatal(p, "ENUM_MODIFIER", "export_name cannot modify an enum", "", t.pos)
             ..
             ret try parseEnumDecl(p)
         elif t.kwType == tkt.KwType.EXTERN:
-            if p.pendingGlobal || p.pendingConst || p.pendingDestructor || p.pendingDefault:
-                try errorFatal(p, "EXTERN_MODIFIER", "global, const, and destr cannot modify an external function", "", t.pos)
+            if p.pendingGlobal || p.pendingConst || p.pendingDestructor || p.pendingDefault || p.pendingExportName != "":
+                try errorFatal(p, "EXTERN_MODIFIER", "global, const, destr, and export_name cannot modify an external function", "", t.pos)
             ..
             isPublic := p.pendingPublic
             p.pendingPublic = false
@@ -2240,7 +2617,7 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
             header.decl = registered
             ret try makeGlStmt(p, nt.GlobalStmt.ExternalFunction(header=header, externalName=externalTk.repr, retType=retType, isPublic=isPublic, noContext=true))
         elif t.kwType == tkt.KwType.LLVM:
-            if p.pendingPublic || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
+            if p.pendingPublic || p.pendingExportName != "" || p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
                 try errorFatal(p, "LLVM_MODIFIER", "modifiers cannot be applied to inline LLVM declarations", "", t.pos)
             ..
             p.consume()
@@ -2279,8 +2656,8 @@ parseGlobalStmt(p Parser*) !nt.GlobalStmt*:
 
 parseProtoDecl(p Parser*) !nt.GlobalStmt*:
     protoTk := try p.peek()
-    if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
-        try errorFatal(p, "PROTO_MODIFIER", "global, const, noctx, and destr cannot modify a prototype", "", protoTk.pos)
+    if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault || p.pendingExportName != "":
+        try errorFatal(p, "PROTO_MODIFIER", "export_name cannot modify a prototype", "", protoTk.pos)
     ..
     p.consume()
     nameTk := try p.peek()
@@ -2292,7 +2669,7 @@ parseProtoDecl(p Parser*) !nt.GlobalStmt*:
     vtableType := try makeDeclarationType(p, "ptr", none)
     vtableField := try protoScope.registerDecl("vtable", decl.DeclKind.Field(name="vtable", type=vtableType))
     vtableField.declType = vtableType
-    registered := try registerParsedDecl(p, nameTk.repr, decl.DeclKind.Proto(name=nameTk.repr, scope=protoScope, methods=decl.emptyDeclArray()), nameTk.pos)
+    registered := try registerParsedDecl(p, nameTk.repr, decl.DeclKind.Proto(name=nameTk.repr, scope=protoScope, methods=decl.emptyDeclArray(), implements=nt.emptyNodeArray[nt.Type*]()), nameTk.pos)
     registered.declType = try makeDeclarationType(p, nameTk.repr, registered)
     registered.isPublic = isPublic
     opening := try p.peek()
@@ -2380,7 +2757,7 @@ parseProtoDecl(p Parser*) !nt.GlobalStmt*:
             try skipToListBoundary(p, tkt.KwType.PAREN_CL)
         ..
     ..
-    registered.kind = decl.DeclKind.Proto(name=nameTk.repr, scope=protoScope, methods=move methodDecls)
+    registered.kind = decl.DeclKind.Proto(name=nameTk.repr, scope=protoScope, methods=move methodDecls, implements=move implements)
     ret try makeGlStmt(p, nt.GlobalStmt.Proto(id=registered.id, name=nameTk.repr, scope=protoScope, implements=move implements, methods=move methods, isPublic=isPublic))
 ..
 
@@ -2429,10 +2806,10 @@ parseUnionDecl(p Parser*) !nt.GlobalStmt*:
         header nt.Header*
         if next.kwType == tkt.KwType.PAREN_OP:
             fields := try parseTypedArgList(p)
-            header = try makeHeader(p, nt.Header(decl=none, scope=none, name=t.repr, fields=move fields, kind=nt.HeaderKind.Plain()))
+            header = try makeHeader(p, t.repr, move fields, nt.HeaderKind.Plain())
         else:
             emptyFields := nt.emptyNodeArray[nt.Expr*]()
-            header = try makeHeader(p, nt.Header(decl=none, scope=none, name=t.repr, fields=move emptyFields, kind=nt.HeaderKind.Plain()))
+            header = try makeHeader(p, t.repr, move emptyFields, nt.HeaderKind.Plain())
         ..
         unionVariantNameIdx, variantNameErr := scope.names.indexOf(t.repr)
         duplicateVariant := variantNameErr.ok()
@@ -2643,10 +3020,11 @@ registerLocalDecl(p Parser*, name str, type nt.Type*, pos org.FilePos) !decl.Dec
 
 parseUseDecl(p Parser*, isPublic bool, prune bool) !void:
     usePos := p.currPos()
-    if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault:
+    if p.pendingGlobal || p.pendingConst || p.pendingNoCtx || p.pendingDestructor || p.pendingDefault || p.pendingExportName != "":
         try nonFatalError(p, "USE_MODIFIER", "only pub may modify a use directive", "", usePos)
     ..
     p.pendingPublic = false
+    p.pendingExportName = ""
     p.pendingGlobal = false
     p.pendingConst = false
     p.pendingNoCtx = false
@@ -2715,6 +3093,12 @@ parseUseDecl(p Parser*, isPublic bool, prune bool) !void:
     absPath := try mk_abs.makeAbsolute(pathTk.repr, fromDir)
     defer absPath.free()
 
+    jsonPath := try mk_abs.makeAbsolute("std:json", "")
+    defer jsonPath.free()
+    if strgs.compare(absPath, jsonPath):
+        p.jsonAlias = aliasTk.repr
+    ..
+
     existingImportCount := p.file.imports.count()
 
     for i := 0 to existingImportCount:
@@ -2730,8 +3114,9 @@ parseUseDecl(p Parser*, isPublic bool, prune bool) !void:
     storedPath := try p.file.imports.get(existingImportCount)
 
     try p.file.importAlias.set(aliasTk.repr, try strgs.copy(storedPath))
+    try p.file.explicitImportAliases.pushRight(try strgs.copy(aliasTk.repr))
     if isPublic:
-        try p.file.publicImportAlias.setBorrowed(aliasTk.repr, true)
+        try p.file.publicImportAliases.pushRight(try strgs.copy(aliasTk.repr))
     ..
 
     # Reserve the path while holding the same lock used by pipeline registration.
@@ -2876,12 +3261,15 @@ pub run(f fctx.FileCtx*) !void:
         try addImplicitContextImport(p)
     ..
     isMainPackage := strgs.compare(f.path, gl.mainUniqueName)
-    if isMainPackage && (try hasMainEntryPoint(f)):
+    if isMainPackage && not gl.DLL_OUTPUT && (try hasMainEntryPoint(f)):
         if gl.naked:
             try addImplicitImport(p, "std:context_naked")
         else:
             try addImplicitImport(p, "std:context_default")
             try addImplicitImport(p, "std:error_report")
+        ..
+        if gl.MODDING_FEATURE && not gl.naked:
+            try addImplicitImport(p, "src/modding_runtime")
         ..
         try addImplicitImport(p, "std:errors")
     ..
@@ -2951,6 +3339,7 @@ initCtx(f fctx.FileCtx*) !Parser:
         errors=try ls.new[comperr.CompErr](ctx.alloc, none),
         moduleSeen=false,
         pendingPublic=false,
+        pendingExportName="",
         pendingGlobal=false,
         pendingConst=false,
         pendingNoCtx=false,
@@ -2958,5 +3347,6 @@ initCtx(f fctx.FileCtx*) !Parser:
         pendingDefault=false,
         pruneNext=false,
         memberContinuationForbiddenDepth=0,
+        jsonAlias="",
     )
 ..

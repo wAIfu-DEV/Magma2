@@ -239,6 +239,39 @@ pub array() !$Value:
     ret Value.Array(value=Array(data=data), allocator=a)
 ..
 
+# Returns an object with one additional owned field. Consumes the input object
+# and value, which makes it convenient to compose JSON literals as expressions.
+pub objectWith(base $Value, key str, value $Value) !$Value:
+    view Object, viewError error = base.asObject()
+    if viewError.nok():
+        base.free()
+        value.free()
+        throw viewError
+    ..
+    setError := view.set(key, move value)
+    if setError.nok():
+        base.free()
+        throw setError
+    ..
+    ret move base
+..
+
+# Returns an array with one additional owned item. Consumes both values.
+pub arrayWith(base $Value, value $Value) !$Value:
+    view Array, viewError error = base.asArray()
+    if viewError.nok():
+        base.free()
+        value.free()
+        throw viewError
+    ..
+    appendError := view.append(move value)
+    if appendError.nok():
+        base.free()
+        throw appendError
+    ..
+    ret move base
+..
+
 # Creates a JSON null value.
 # @complexity O(1)
 # @example

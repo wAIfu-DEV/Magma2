@@ -10,6 +10,8 @@ Notation: `...` means repetition; brackets in grammar examples denote optional/r
 
 **Decimal numeric literals.** Syntax: digit-started numeric text, optional leading `-`, decimal point; lexer accepts digits, `.` and `-` in a number token. Exponent notation is not a distinct lexer form (`lexer.mg:toggleNumberMode`, `lexer.mg:run`). See the [detailed guide](syntax/decimal-numeric-literals.md) for usage examples and technical notes. Example: `count i32 = 42 ↵ ratio f64 = -3.5`.
 
+**Implicit numeric conversions.** Type compatibility permits only range-safe integer widening and floating-point widening; narrowing and integer/floating-point conversions need explicit casts. See the [conversion rules](syntax/implicit-numeric-conversions.md).
+
 **Hexadecimal numeric literals.** Syntax: `0x...` / `0X...` with hex digits; token representation includes the language's synthetic `u` prefix (`lexer.mg:toggleNumberMode`, `lexer.mg:lexHexNum`). See the [detailed guide](syntax/hexadecimal-numeric-literals.md) for usage examples and technical notes. Example: `mask u32 = 0x00ff`.
 
 **String literals.** Syntax: double-quoted, may span source newlines; backslash escapes include `\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`, `\'`, `\"` (and escaped backtick handling in character literals) (`lexer.mg:toggleStringMode`, `escapeChar`). See the [detailed guide](syntax/string-literals.md) for usage examples and technical notes. Example: `print("hello\n")`.
@@ -203,6 +205,8 @@ Notation: `...` means repetition; brackets in grammar examples denote optional/r
 
 **Literal expression.** Syntax: any literal form listed above. See the [detailed guide](syntax/literal-expression.md) for usage examples and technical notes. Example: ``42 ↵ "hello" ↵ true ↵ none ↵ 'x' ↵ `λ```.
 
+**JSON literal.** Syntax: `json <scalar>`, `json {key: value, ...}`, or `json [value, ...]`; requires `std:json` imported under any alias. The `json` prefix is contextual, so normal module access such as `js.array()` remains available. Nested scalar literals convert directly, while nonliteral values must already have the imported module's `Value` type. See the [detailed guide](syntax/json-literal.md). Example: `value := try json {name: "Magma", enabled: true, tags: ["compiler", "LSP"]}`.
+
 **Array type/constructor expression.** Syntax: `[length] ElementType`; inferred length form `[]ElementType(...)` requires an initializer list. See the [detailed guide](syntax/array-type-constructor-expression.md) for usage examples and technical notes. Example: `[16]u8`.
 
 **Array initializer / constructor call.** Syntax: `[]ElementType(expr, ...)` (also explicit-length array expressions are represented by `[length]Type`; check semantics for initializer rules). See the [detailed guide](syntax/array-initializer-constructor-call.md) for usage examples and technical notes. Example: `[]u8(1, 2, 3)`.
@@ -222,6 +226,8 @@ Notation: `...` means repetition; brackets in grammar examples denote optional/r
 **Try expression.** Syntax: `try expr` (intended for call expressions). See the [detailed guide](syntax/try-expression.md) for usage examples and technical notes. Example: `contents := try read(path)`.
 
 **Sizeof expression.** Syntax: `sizeof Type`. See the [detailed guide](syntax/sizeof-expression.md) for usage examples and technical notes. Example: `size := sizeof(Header)`.
+
+**Type information expression.** Syntax: `typeinfo Type`. Returns a pointer to static reflection metadata. See the [type information guide](syntax/typeinfo-expression.md).
 
 **Unary negation.** Syntax: `-expr`. See the [detailed guide](syntax/unary-negation.md) for usage examples and technical notes. Example: `temperature := -current`.
 
@@ -258,7 +264,7 @@ Notation: `...` means repetition; brackets in grammar examples denote optional/r
 
 Lexer punctuation tokens: `=`, `:=`, `(`, `)`, `[`, `]`, `{`, `}`, `:`, `.`, `..`, `!`, `,`, `-`, `+`, `$`, `*`, `&`, `==`, `!=`, `<`, `>`, `<=`, `>=`, `|`, `^`, `~`, `<<`, `>>`, `&&`, `||`, `@`, `%`, `/`. Braces are tokenized but are not consumed by a source grammar production in the current parser. See [punctuation and reserved words](syntax/punctuation-and-reserved-words.md) for the full token reference. Example: `a + b` uses an operator token, and `call(value)` uses delimiter tokens.
 
-Reserved keyword spellings: `mod`, `use`, `link`, `bundle`, `pub`, `ret`, `throw`, `llvm`, `if`, `elif`, `else`, `true`, `false`, `none`, `loop`, `try`, `defer`, `onerror`, `sizeof`, `continue`, `break`, `ext`, `addrof`, `destr`, `const`, `alias`, `for`, `to`, `bounded`, `unsafe`, `noctx`, `not`, `fn`, `as`, `union`, `match`, `case`, `global`, `enum`, `with`, `then`, `zero`.
+Reserved keyword spellings: `mod`, `use`, `link`, `bundle`, `pub`, `ret`, `throw`, `llvm`, `if`, `elif`, `else`, `true`, `false`, `none`, `loop`, `try`, `defer`, `onerror`, `sizeof`, `typeinfo`, `continue`, `break`, `ext`, `addrof`, `destr`, `const`, `alias`, `for`, `to`, `bounded`, `unsafe`, `noctx`, `not`, `fn`, `as`, `union`, `match`, `case`, `global`, `enum`, `with`, `then`, `zero`.
 
 `to` is also accepted as a name in designated name positions. `then` is used by `with`; all other keyword spellings above have a corresponding construct or token use in the parser.
 

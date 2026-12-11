@@ -11,6 +11,7 @@ use "std:strings" strgs
 use "std:time" time
 use "std:io" io
 use "std:list" ls
+use "std:thread" thread
 
 use "shared/filectx" fctx
 use "lexer" lx
@@ -27,11 +28,23 @@ use "helper/logger" log
 # thin wrapper around file context, prevents copy
 fw(
     f fctx.FileCtx*,
+    cancellation abort.Signal,
 )
 
 pathWork(
     path str,
 )
+
+openPathWithCurrentDocument(path str) !$fctx.FileCtx:
+    if gl.openDocumentTextProvider != none:
+        content, contentError := gl.openDocumentTextProvider(gl.openDocumentTextContext, path)
+        if contentError.ok():
+            defer content.free()
+            ret try opf.openFileWithText(path, content)
+        ..
+    ..
+    ret try opf.openFile(path)
+..
 
 pipelineEntry(w fw*, a abort.Signal) !error:
     defer gl.runningPipelines.fetchSub(1)
@@ -42,7 +55,11 @@ pipelineEntry(w fw*, a abort.Signal) !error:
 
     try gl.startLog(log.LogLevel.DEBUG).write("STARTED ").writeLn(f.path).end()
 
+    try w.cancellation.check()
+    try a.check()
     f.tokens = try lx.run(f)
+    try w.cancellation.check()
+    try a.check()
 
     lexElapasedUs := time.elapsedUs(start)
     f.lexingUs = lexElapasedUs
@@ -52,7 +69,10 @@ pipelineEntry(w fw*, a abort.Signal) !error:
         try lx.printTokens(f)
     ..
 
+    try a.check()
     try parser.run(f)
+    try w.cancellation.check()
+    try a.check()
 
     if gl.logger.level <= log.LogLevel.VERBOSE:
         try node_printer.printRoot(addrof f.astRoot)
@@ -74,18 +94,18 @@ pipelineEntry(w fw*, a abort.Signal) !error:
     ret errs.ok()
 ..
 
-pub pipelineAsync(f fctx.FileCtx*) !$future.Future[error]:
+pub pipelineAsync(f fctx.FileCtx*, cancellation abort.Signal) !$future.Future[error]:
     gl.runningPipelines.fetchAdd(1)
 
-    ret try future.newAbort[error, fw](ctx.exec, pipelineEntry, fw(f=f))
+    ret try future.newAbort[error, fw](ctx.exec, pipelineEntry, fw(f=f, cancellation=cancellation))
 ..
 
 pipelinePathEntry(w pathWork*, a abort.Signal) !error:
 
-    file := try opf.openFile(w.path)
+    file := try openPathWithCurrentDocument(w.path)
     filePtr := try retainImportedFile(move file)
 
-    stored := fw(f=filePtr)
+    stored := fw(f=filePtr, cancellation=gl.pipelineCancellation)
     ret try pipelineEntry(addrof stored, a)
 ..
 
@@ -120,11 +140,12 @@ pub pipelineSync(f fctx.FileCtx*) !error:
 
     abctrl := try abort.new()
     defer abctrl.close()
-    w := fw(f=f)
+    w := fw(f=f, cancellation=abctrl.signal())
     ret try pipelineEntry(addrof w, abctrl.signal())
 ..
 
-checkParsedGraph(file fctx.FileCtx*, rootPath str, visited ls.List[str]*, files fctx.FileArray*, waitForParse bool) !void:
+checkParsedGraph(file fctx.FileCtx*, rootPath str, visited ls.List[str]*, files fctx.FileArray*, waitForParse bool, cancellation abort.Signal) !void:
+    try cancellation.check()
     for i := 0 to visited.count():
         prior := try visited.get(i)
         if strgs.compare(prior, file.path):
@@ -134,13 +155,42 @@ checkParsedGraph(file fctx.FileCtx*, rootPath str, visited ls.List[str]*, files 
 
     if waitForParse && not strgs.compare(file.path, rootPath):
         pipeline := try gl.pipelines.take(file.path)
+        if cancellation.state != none:
+            loop true:
+                if cancellation.isAborted():
+                    pipeline.abort()
+                ..
+                done, doneError := pipeline.isDone()
+                if doneError.nok():
+                    pipeline.abort()
+                    ignoredPipelineResult, ignoredAwaitError := pipeline.await()
+                    ignoredPipelineResult = ignoredPipelineResult
+                    ignoredAwaitError = ignoredAwaitError
+                    throw doneError
+                ..
+                if done:
+                    break
+                ..
+                thread.yield()
+            ..
+        ..
         pipelineResult, awaitErr := pipeline.await()
         if awaitErr.nok():
-            try gl.startLog(log.LogLevel.DEFAULT).write("PARSE THREW ").writeLn(file.path).end()
+            if file.collectDiagnostics && gl.frontendDiagnosticsPublisher != none:
+                try gl.frontendDiagnosticsPublisher(gl.frontendDiagnosticsPublisherContext, file)
+            ..
+            if not gl.LSP_MODE:
+                try gl.startLog(log.LogLevel.DEFAULT).write("PARSE THREW ").writeLn(file.path).end()
+            ..
             throw awaitErr
         ..
         if pipelineResult.code() != 0:
-            try gl.startLog(log.LogLevel.DEFAULT).write("PARSE FAILED ").writeLn(file.path).end()
+            if file.collectDiagnostics && gl.frontendDiagnosticsPublisher != none:
+                try gl.frontendDiagnosticsPublisher(gl.frontendDiagnosticsPublisherContext, file)
+            ..
+            if not gl.LSP_MODE:
+                try gl.startLog(log.LogLevel.DEFAULT).write("PARSE FAILED ").writeLn(file.path).end()
+            ..
             throw pipelineResult
         ..
     ..
@@ -161,27 +211,57 @@ checkParsedGraph(file fctx.FileCtx*, rootPath str, visited ls.List[str]*, files 
             continue
         ..
         importedFile := try gl.files.get(importPath)
-        try checkParsedGraph(importedFile, rootPath, visited, files, waitForParse)
+        try checkParsedGraph(importedFile, rootPath, visited, files, waitForParse, cancellation)
+    ..
+    if file.collectDiagnostics && gl.frontendDiagnosticsPublisher != none:
+        try gl.frontendDiagnosticsPublisher(gl.frontendDiagnosticsPublisherContext, file)
     ..
     try files.pushRight(ctx.alloc, file)
 ..
 
-pub checkGraph(root fctx.FileCtx*, strictChecking bool) !error:
+pub checkGraph(root fctx.FileCtx*, strictChecking bool, cancellation abort.Signal) !error:
     visited := try ls.new[str](ctx.alloc, none)
     defer visited.free()
     files := fctx.emptyFileArray()
-    try checkParsedGraph(root, root.path, addrof visited, addrof files, true)
+    try checkParsedGraph(root, root.path, addrof visited, addrof files, true, cancellation)
+    try cancellation.check()
     try link_checker.runGraph(files)
+    try cancellation.check()
+    ret errs.ok()
+..
+
+pub checkSafetyGraph(root fctx.FileCtx*, strictChecking bool) !error:
+    visited := try ls.new[str](ctx.alloc, none)
+    defer visited.free()
+    files := fctx.emptyFileArray()
+    try checkParsedGraph(root, root.path, addrof visited, addrof files, false, abort.Signal(state=none))
     ret try safety_checker.runGraph(files, strictChecking)
+..
+
+pub checkSafetyFilesGraph(files fctx.FileArray, strictChecking bool, diagnostics str*, silent bool) !error:
+    outcome := try safety_checker.runGraphWithDiagnostics(files, strictChecking, silent)
+    onerror outcome.free()
+    failure := outcome.failure
+    emptyDiagnostics := try strgs.alloc(0)
+    unsafe:
+        *diagnostics = move outcome.diagnostics
+        outcome.diagnostics = move emptyDiagnostics
+    ..
+    outcome.free()
+    ret failure
+..
+
+pub checkSafetyFilesGraphResult(files fctx.FileArray, strictChecking bool, silent bool) !$safety_checker.SafetyResult:
+    ret try safety_checker.runGraphWithDiagnostics(files, strictChecking, silent)
 ..
 
 # Reconstruct the dependency-first graph after checking for backend consumers.
 # FileCtx objects are retained by the frontend for the duration of the build.
-pub collectCheckedGraph(root fctx.FileCtx*) !$fctx.FileArray:
+pub collectCheckedGraph(root fctx.FileCtx*, cancellation abort.Signal) !$fctx.FileArray:
     visited := try ls.new[str](ctx.alloc, none)
     defer visited.free()
     files := fctx.emptyFileArray()
-    try checkParsedGraph(root, root.path, addrof visited, addrof files, false)
+    try checkParsedGraph(root, root.path, addrof visited, addrof files, false, cancellation)
     ret files
 ..
 

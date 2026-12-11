@@ -33,5 +33,9 @@ pub getCacheVersion(toolVersions tools.ToolVersions*) !$str:
     defer clangVersionPrefix.free()
     toolVersionText := try strings.concat(clangVersionPrefix, toolVersions.clangVersionText)
     defer toolVersionText.free()
-    ret try strings.concat(compiler_version.VERSION, toolVersionText)
+    # This marker also protects direct self-hosted builds that reuse the
+    # generated compiler version.
+    abiVersion := try strings.concat(compiler_version.VERSION, "\nllvm-abi: fixed-prototype-descriptor-v2")
+    defer abiVersion.free()
+    ret try strings.concat(abiVersion, toolVersionText)
 ..

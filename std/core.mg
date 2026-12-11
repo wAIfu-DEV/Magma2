@@ -2,6 +2,7 @@ mod core
 # Intrinsic types and methods imported implicitly by every Magma program.
 
 use "std:allocator" as alc
+use "std:checked" as checked
 use "std:llvm" as low
 
 # Capacity used by the allocation-free error trace arena.
@@ -22,6 +23,93 @@ pub error(
     __traceSlot u16
     __messageLength u16
 )
+
+pub TypeInfo(
+    name str
+    size u64
+    alignment u64
+    fields FieldInfo[]
+)
+
+pub FieldInfo(
+    name str
+    type TypeInfo*
+    offset u64
+    size u64
+    alignment u64
+)
+
+pub prototype(
+    __vtable ptr
+    __impl ptr
+)
+
+# The compiler emits this prefix before the interface method entries.
+PrototypeVTable(
+    free fn(ptr) void
+    identity ptr
+)
+
+pub noctx samePrototypeVTable(left ptr, right ptr) bool:
+    if left == right:
+        ret true
+    ..
+    if left == none || right == none:
+        ret false
+    ..
+
+    leftTable := low.reinterpret[PrototypeVTable](left)
+    rightTable := low.reinterpret[PrototypeVTable](right)
+    ret leftTable.identity == rightTable.identity
+..
+
+pub default destr prototype.free() void:
+    if this.__vtable == none:
+        ret
+    ..
+
+    table := low.reinterpret[PrototypeVTable](this.__vtable)
+    cleanup := table.free
+    if cleanup != none:
+        cleanup(this.__impl)
+    ..
+..
+
+# Kept immediately before the aligned implementation address.
+PrototypeBoxHeader(
+    allocator alc.Allocator
+    allocation ptr
+)
+
+pub allocPrototypeBox(size u64, alignment u64) !ptr:
+    # The header contains pointer-aligned fields and must also be aligned.
+    boxAlignment := alignment
+    if boxAlignment < sizeof ptr:
+        boxAlignment = sizeof ptr
+    ..
+    headerSize := sizeof PrototypeBoxHeader
+    paddedHeader := try checked.uAdd(headerSize, boxAlignment - 1)
+    allocationSize := try checked.uAdd(paddedHeader, size)
+    allocator := ctx.alloc
+    allocation := try allocator.alloc(allocationSize)
+    onerror allocator.free(allocation)
+
+    afterHeader := try checked.uAdd(low.ptrToInt(allocation), headerSize)
+    address := try checked.alignUp(afterHeader, boxAlignment)
+    header := low.reinterpret[PrototypeBoxHeader](low.intToPtr(address - headerSize))
+    unsafe:
+        *header = PrototypeBoxHeader(allocator=allocator, allocation=move allocation)
+    ..
+    ret low.intToPtr(address)
+..
+
+pub freePrototypeBox(implementation ptr) void:
+    address := low.ptrToInt(implementation) - sizeof PrototypeBoxHeader
+    header := low.reinterpret[PrototypeBoxHeader](low.intToPtr(address))
+    allocator := header.allocator
+    allocation := header.allocation
+    allocator.free(allocation)
+..
 
 pub slice(
     __data ptr

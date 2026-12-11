@@ -7,28 +7,71 @@ mod llvm_lowering
 
 use "std:hash" hash
 use "std:strings" strings
+use "std:errors" errs
 use "std:strconv" strconv
-use "std:builder" builder
+use "std:builder_paged" builder
 use "std:fs" fs
+use "std:path" path
 use "std:cast" cast
 use "std:slices" slices
 use "std:list" ls
+use "std:array" arr
+use "std:hash_map" hm
 use "std:utf8" utf8
 use "shared/filectx" fctx
 use "shared/origin" org
+use "shared/comperr" comperr
 use "shared/token_types" tokens
 use "shared/global" gl
 use "compiler_version" compilerVersion
 use "compiler_known" known
-
+use "compiler_platform" platform
 use "shared/node_types" nt
 use "decl_resolver" dclr
 use "link_checker" checker
+
+# Experimental ABI path for throwing functions that return a struct. Keep this
+# compile-time switch so both ABIs can be benchmarked from the same source.
+const FEATURE_THROWING_STRUCT_OUT_POINTER bool = true
+const FEATURE_FORWARD_THROWING_STRUCT_RETURN bool = true
+const ERR_UNRESOLVED_NUMERIC_LOWERING u32 = 0x7FFFFF01
+const ERR_MISSING_LOWERING_TYPE_PARAMETER u32 = 0x7FFFFF02
+
+LoweringDiagnosticSite(
+    position org.FilePos
+    hasSourceSpan bool
+    sourceStart u64
+    sourceEnd u64
+)
+
+unresolvedNumericLoweringError() error:
+    message str = "numeric expression reached LLVM lowering without a concrete type"
+    ret error(
+        __message=message.__data,
+        __code=ERR_UNRESOLVED_NUMERIC_LOWERING,
+        __traceSlot=0,
+        __messageLength=cast.u64to16(message.countBytes()),
+    )
+..
 
 
 freeLoweredArgument(value $str) void:
     value.free()
 ..
+
+LoweredCallArgument(
+    type nt.Type*
+    operand str
+)
+
+destr LoweredCallArgument.free() void:
+    this.operand.free()
+..
+
+freeLoweredCallArgument(argument $LoweredCallArgument) void:
+    argument.free()
+..
+
 
 loweredConcreteType(state LoweringState*, type nt.Type*) !$nt.Type*:
     if type == none:
@@ -48,7 +91,13 @@ loweredConcreteType(state LoweringState*, type nt.Type*) !$nt.Type*:
                         ret try state.genericTypeArgs.get(i)
                     ..
                 ..
-                throw "generic type parameter is absent from the lowering specialization"
+                parameterName := kind.name
+                throw error(
+                    __message=parameterName.__data,
+                    __code=ERR_MISSING_LOWERING_TYPE_PARAMETER,
+                    __traceSlot=0,
+                    __messageLength=cast.u64to16(parameterName.countBytes()),
+                )
             else:
                 ret type
             ..
@@ -123,86 +172,227 @@ storeLoweredType(value nt.Type) !nt.Type*:
     ret concrete
 ..
 
-pushLoweredArgument(values ls.List[str]*, argument $str) !bool:
-    try values.pushRight(move argument)
-    ret true
-..
-
-lowerCallArguments(state LoweringState*, args nt.NodeArray[nt.Expr*]) !$ls.List[str]:
-    values := try ls.new[str](ctx.alloc, freeLoweredArgument)
+lowerCallArguments(state LoweringState*, args nt.NodeArray[nt.Expr*], signature CallArgumentSignature) !$ls.List[LoweredCallArgument]:
+    backing := try arr.newWithSize[LoweredCallArgument](ctx.alloc, 0, 0, args.count())
+    values := ls.fromArray[LoweredCallArgument](ctx.alloc, move backing, freeLoweredCallArgument)
+    onerror values.free()
     for i := 0 to args.count():
-        argumentExpr nt.Expr*, getError error = args.get(i)
-        if getError.nok():
-            values.free()
-            throw getError
-        ..
-        argument str, emitError error = lowerCallArgument(state, argumentExpr)
-        if emitError.nok():
-            values.free()
-            throw emitError
-        ..
-        pushed bool, pushError error = pushLoweredArgument(addrof values, move argument)
-        if pushError.nok():
-            values.free()
-            throw pushError
-        ..
+        argument := try lowerCallArgument(state, try args.get(i), signature, i)
+        try values.pushRight(move argument)
     ..
     ret move values
 ..
 
-lowerCallArgument(state LoweringState*, argumentExpr nt.Expr*) !$str:
-    argumentType := try expressionType(argumentExpr)
-    if state.tryContextDepth != 0 && isThrowingType(argumentType):
-        ret try emitTry(state, argumentExpr)
+lowerCallArgument(state LoweringState*, expression nt.Expr*, signature CallArgumentSignature, index u64) !$LoweredCallArgument:
+    expressionTypeNode := try expressionType(expression)
+    actualType := expressionTypeNode
+    operand $str
+    if state.tryContextDepth != 0 && isThrowingType(expressionTypeNode):
+        actualType = try throwingValueType(expressionTypeNode)
+        operand = try emitTry(state, expression, "")
+    else:
+        operand = try emitExpr(state, expression)
     ..
-    ret try emitExpr(state, argumentExpr)
+    formalType, formalError := callFormalArgumentType(state, signature, index)
+    if formalError.nok():
+        operand.free()
+        throw formalError
+    ..
+    callType := actualType
+    if formalType != none:
+        converted, conversionError := convertCallArgument(state, operand, actualType, formalType, addrof callType)
+        if conversionError.nok():
+            operand.free()
+            throw conversionError
+        ..
+        if converted.countBytes() != 0:
+            operand.free()
+            operand = move converted
+        else:
+            converted.free()
+        ..
+    ..
+    ret LoweredCallArgument(type=callType, operand=move operand)
 ..
 
-loweredCallArgumentType(state LoweringState*, argumentExpr nt.Expr*) !nt.Type*:
-    argumentType := try expressionType(argumentExpr)
-    if state.tryContextDepth != 0 && isThrowingType(argumentType):
-        ret try throwingValueType(argumentType)
+loweredCallFormalType(state LoweringState*, type nt.Type*, typeParams dclr.DeclArray, typeArgs nt.NodeArray[nt.Type*], depth u64) !$nt.Type*:
+    if type == none || depth > 64:
+        ret type
     ..
-    ret argumentType
+    match type as value:
+    case nt.Type.Named:
+        for i := 0 to typeParams.count():
+            if try typeParams.get(i) == value.decl:
+                ret try loweredConcreteType(state, try typeArgs.get(i))
+            ..
+        ..
+        ret try loweredConcreteType(state, type)
+    case nt.Type.Pointer:
+        inner := try loweredCallFormalType(state, value.toType, typeParams, typeArgs, depth + 1)
+        if inner == value.toType:
+            ret type
+        ..
+        ret try storeLoweredType(nt.Type.Pointer(toType=inner))
+    case nt.Type.Slice:
+        inner := try loweredCallFormalType(state, value.ofType, typeParams, typeArgs, depth + 1)
+        if inner == value.ofType:
+            ret type
+        ..
+        ret try storeLoweredType(nt.Type.Slice(ofType=inner))
+    case nt.Type.Owned:
+        inner := try loweredCallFormalType(state, value.ofType, typeParams, typeArgs, depth + 1)
+        if inner == value.ofType:
+            ret type
+        ..
+        ret try storeLoweredType(nt.Type.Owned(ofType=inner))
+    case nt.Type.Throwing:
+        inner := try loweredCallFormalType(state, value.ofType, typeParams, typeArgs, depth + 1)
+        if inner == value.ofType:
+            ret type
+        ..
+        ret try storeLoweredType(nt.Type.Throwing(ofType=inner))
+    case nt.Type.Templated:
+        arguments := nt.emptyTypeArray()
+        changed := false
+        for i := 0 to value.args.count():
+            prior := try value.args.get(i)
+            concrete := try loweredCallFormalType(state, prior, typeParams, typeArgs, depth + 1)
+            changed = changed || concrete != prior
+            try arguments.pushRight(ctx.alloc, concrete)
+        ..
+        if not changed:
+            ret type
+        ..
+        ret try storeLoweredType(nt.Type.Templated(owner=value.owner, args=move arguments))
+    case nt.Type.Function:
+        arguments := nt.emptyTypeArray()
+        changed := false
+        for i := 0 to value.args.count():
+            prior := try value.args.get(i)
+            concrete := try loweredCallFormalType(state, prior, typeParams, typeArgs, depth + 1)
+            changed = changed || concrete != prior
+            try arguments.pushRight(ctx.alloc, concrete)
+        ..
+        result := try loweredCallFormalType(state, value.returnType, typeParams, typeArgs, depth + 1)
+        changed = changed || result != value.returnType
+        if not changed:
+            ret type
+        ..
+        ret try storeLoweredType(nt.Type.Function(args=move arguments, returnType=result, noContext=value.noContext))
+    else:
+        ret type
+    ..
+..
+
+functionTypeForCall(type nt.Type*) !nt.Type*:
+    if type == none:
+        ret none
+    ..
+    match type as value:
+    case nt.Type.Function:
+        ret type
+    case nt.Type.Pointer:
+        ret try functionTypeForCall(value.toType)
+    case nt.Type.Owned:
+        ret try functionTypeForCall(value.ofType)
+    case nt.Type.Named:
+        if value.decl != none:
+            match value.decl.kind as declarationKind:
+            case dclr.DeclKind.Alias:
+                ret try functionTypeForCall(declarationKind.target)
+            else:
+                ret none
+            ..
+        ..
+        ret none
+    else:
+        ret none
+    ..
+..
+
+callFormalArgumentType(state LoweringState*, signature CallArgumentSignature, argumentIndex u64) !$nt.Type*:
+    formal nt.Type* = none
+    if signature.functionType != none:
+        callable := try functionTypeForCall(signature.functionType)
+        if callable != none:
+            match callable as function:
+            case nt.Type.Function:
+                formalIndex := argumentIndex + signature.receiverOffset
+                if formalIndex < function.args.count():
+                    formal = try function.args.get(formalIndex)
+                ..
+            else:
+                callable = callable
+            ..
+        ..
+    elif signature.declaration != none:
+        match signature.declaration.kind as function:
+        case dclr.DeclKind.Function:
+            formalIndex := argumentIndex + signature.receiverOffset
+            if formalIndex < function.args.count():
+                argument := try function.args.get(formalIndex)
+                match argument.kind as argumentKind:
+                case dclr.DeclKind.Argument:
+                    formal = argumentKind.type
+                else:
+                    formal = argument.declType
+                ..
+            ..
+        else:
+            signature.declaration = signature.declaration
+        ..
+    ..
+    if formal == none:
+        ret none
+    ..
+    ret try loweredCallFormalType(state, formal, signature.typeParams, signature.typeArgs, 0)
+..
+
+declarationName(declaration dclr.Decl*) str:
+    name str
+    match declaration.kind as kind:
+    case dclr.DeclKind.Module:
+        name = kind.name
+    case dclr.DeclKind.Variable:
+        name = kind.name
+    case dclr.DeclKind.Argument:
+        name = kind.name
+    case dclr.DeclKind.Field:
+        name = kind.name
+    case dclr.DeclKind.Function:
+        name = kind.name
+    case dclr.DeclKind.Struct:
+        name = kind.name
+    case dclr.DeclKind.Alias:
+        name = kind.name
+    case dclr.DeclKind.Union:
+        name = kind.name
+    case dclr.DeclKind.Enum:
+        name = kind.name
+    case dclr.DeclKind.Proto:
+        name = kind.name
+    case dclr.DeclKind.UnionVariant:
+        name = kind.name
+    case dclr.DeclKind.EnumVariant:
+        name = kind.name
+    case dclr.DeclKind.TypeParameter:
+        name = kind.name
+    ..
+    ret name
+..
+
+appendNamedIdentity(out builder.Builder*, declaration dclr.Decl*) !void:
+    try out.appendBorrowed("m")
+    try out.appendUint(hash.string(declaration.module.path))
+    try out.appendBorrowed("_")
+    try out.appendBorrowed(declarationName(declaration))
 ..
 
 namedIdentity(declaration dclr.Decl*) !$str:
-    moduleHash := try strconv.formatUint(hash.string(declaration.module.path))
-    defer moduleHash.free()
-    declarationName str
-    match declaration.kind as kind:
-    case dclr.DeclKind.Module:
-        declarationName = kind.name
-    case dclr.DeclKind.Variable:
-        declarationName = kind.name
-    case dclr.DeclKind.Argument:
-        declarationName = kind.name
-    case dclr.DeclKind.Field:
-        declarationName = kind.name
-    case dclr.DeclKind.Function:
-        declarationName = kind.name
-    case dclr.DeclKind.Struct:
-        declarationName = kind.name
-    case dclr.DeclKind.Alias:
-        declarationName = kind.name
-    case dclr.DeclKind.Union:
-        declarationName = kind.name
-    case dclr.DeclKind.Enum:
-        declarationName = kind.name
-    case dclr.DeclKind.Proto:
-        declarationName = kind.name
-    case dclr.DeclKind.UnionVariant:
-        declarationName = kind.name
-    case dclr.DeclKind.EnumVariant:
-        declarationName = kind.name
-    case dclr.DeclKind.TypeParameter:
-        declarationName = kind.name
-    ..
-    prefix := try strings.concat("m", moduleHash)
-    defer prefix.free()
-    separated := try strings.concat(prefix, "_")
-    defer separated.free()
-    ret try strings.concat(separated, declarationName)
+    out := try builder.new()
+    defer out.free()
+    try appendNamedIdentity(addrof out, declaration)
+    ret try out.build()
 ..
 
 pub symbolName(declaration dclr.Decl*) !$str:
@@ -211,14 +401,17 @@ pub symbolName(declaration dclr.Decl*) !$str:
 
 # LLVM type layouts need declaration identity, not just the source spelling.
 # A union variant and a top-level type may share a name in the same module.
+appendTypeIdentity(out builder.Builder*, declaration dclr.Decl*) !void:
+    try appendNamedIdentity(out, declaration)
+    try out.appendBorrowed("_d")
+    try out.appendUint(declaration.id)
+..
+
 typeIdentity(declaration dclr.Decl*) !$str:
-    base := try namedIdentity(declaration)
-    defer base.free()
-    id := try strconv.formatUint(declaration.id)
-    defer id.free()
-    prefix := try strings.concat(base, "_d")
-    defer prefix.free()
-    ret try strings.concat(prefix, id)
+    out := try builder.new()
+    defer out.free()
+    try appendTypeIdentity(addrof out, declaration)
+    ret try out.build()
 ..
 
 appendNameKey(out builder.Builder*, name nt.Name*) !void:
@@ -235,9 +428,7 @@ appendNameKey(out builder.Builder*, name nt.Name*) !void:
         try out.appendBorrowed("C")
         for i := 0 to value.names.count():
             part := try value.names.get(i)
-            partLength := try strconv.formatUint(part.countBytes())
-            defer partLength.free()
-            try out.appendCopy(partLength)
+            try out.appendUint(part.countBytes())
             try out.appendBorrowed(":")
             try out.appendCopy(part)
         ..
@@ -261,14 +452,10 @@ appendTypeKey(out builder.Builder*, type nt.Type*, depth u64) !void:
             else:
                 if value.decl.module == none || dclr.isImplicitCoreModule(value.decl.module):
                     try out.appendBorrowed("B")
-                    lowered := try typeName(type)
-                    defer lowered.free()
-                    try out.appendCopy(lowered)
+                    try out.appendOwned(try typeName(type))
                 else:
                     try out.appendBorrowed("N")
-                    identity := try typeIdentity(value.decl)
-                    defer identity.free()
-                    try out.appendCopy(identity)
+                    try appendTypeIdentity(out, value.decl)
                 ..
             ..
         else:
@@ -310,8 +497,21 @@ appendTypeKey(out builder.Builder*, type nt.Type*, depth u64) !void:
         try appendTypeKey(out, value.returnType, depth + 1)
     case nt.Type.CompilerKnown:
         throw "unresolved compiler-known type used in specialization identity"
+    case nt.Type.IntAny:
+        throw unresolvedNumericLoweringError()
+    case nt.Type.FloatAny:
+        throw unresolvedNumericLoweringError()
     case nt.Type.Void:
         try out.appendBorrowed("V")
+    ..
+..
+
+appendSpecializationArgs(out builder.Builder*, typeArgs nt.NodeArray[nt.Type*]) !void:
+    try out.appendBorrowed("_")
+    for i := 0 to typeArgs.count():
+        typeArgument := try typeArgs.get(i)
+        try appendTypeKey(out, typeArgument, 0)
+        try out.appendBorrowed("_")
     ..
 ..
 
@@ -329,24 +529,71 @@ pub specializationSymbol(declaration dclr.Decl*, typeArgs nt.NodeArray[nt.Type*]
     defer base.free()
     canonical := try builder.new()
     defer canonical.free()
-    try canonical.appendCopy(base)
-    try canonical.appendBorrowed("_")
-    for i := 0 to typeArgs.count():
-        typeArgument := try typeArgs.get(i)
-        try appendTypeKey(addrof canonical, typeArgument, 0)
-        try canonical.appendBorrowed("_")
-    ..
+    try canonical.appendBorrowed(base)
+    try appendSpecializationArgs(addrof canonical, typeArgs)
     canonicalText := try canonical.build()
     defer canonicalText.free()
-    suffix := try strconv.formatUint(hash.string(canonicalText))
-    defer suffix.free()
     resultBuilder := try builder.new()
     defer resultBuilder.free()
-    try resultBuilder.appendCopy(base)
+    try resultBuilder.appendBorrowed(base)
     try resultBuilder.appendBorrowed("_g")
-    try resultBuilder.appendCopy(suffix)
-    result := try resultBuilder.build()
-    ret move result
+    try resultBuilder.appendUint(hash.string(canonicalText))
+    ret try resultBuilder.build()
+..
+
+structSpecializationKey(template dclr.Decl*, typeArgs nt.NodeArray[nt.Type*]) !$str:
+    canonical := try builder.new()
+    defer canonical.free()
+    try appendTypeIdentity(addrof canonical, template)
+    try appendSpecializationArgs(addrof canonical, typeArgs)
+    ret try canonical.build()
+..
+
+# Publish immutable indexes before launching lowering tasks.
+pub indexStructSpecializations(files fctx.FileArray) !void:
+    for fileIndex := 0 to files.count():
+        file := try files.get(fileIndex)
+        for i := 0 to file.specializations.count():
+            specialization := try file.specializations.get(i)
+            if specialization.isFunction:
+                continue
+            ..
+            if file.structSpecializations == none:
+                index := try hm.new[nt.Specialization*](8, none)
+                onerror index.free()
+                storage := try ctx.alloc.allocT[hm.HashMap[nt.Specialization*]](1)
+                unsafe: *storage = move index ..
+                file.structSpecializations = storage
+            ..
+            key := try structSpecializationKey(specialization.template, specialization.typeArgs)
+            defer key.free()
+            if not file.structSpecializations.contains(key):
+                try file.structSpecializations.setBorrowed(key, specialization)
+            ..
+        ..
+    ..
+..
+
+pub freeStructSpecializationIndexes(files fctx.FileArray) void:
+    for fileIndex := 0 to files.count():
+        file, failure := files.get(fileIndex)
+        if failure.nok():
+            continue
+        ..
+        if file.structSpecializations != none:
+            unsafe file.structSpecializations.free()
+            ctx.alloc.free(file.structSpecializations)
+            file.structSpecializations = none
+        ..
+    ..
+..
+
+findStructSpecialization(template dclr.Decl*, key str) !nt.Specialization*:
+    provider := try gl.files.get(template.module.path)
+    if provider.structSpecializations != none && provider.structSpecializations.contains(key):
+        ret try provider.structSpecializations.get(key)
+    ..
+    ret none
 ..
 
 loweredSpecializationSymbol(state LoweringState*, declaration dclr.Decl*, typeArgs nt.NodeArray[nt.Type*]) !$str:
@@ -359,32 +606,47 @@ loweredSpecializationSymbol(state LoweringState*, declaration dclr.Decl*, typeAr
     ret move symbol
 ..
 
+namedTypeName(declaration dclr.Decl*) !$str:
+    out := try builder.new()
+    defer out.free()
+    try out.appendBorrowed("%")
+    try appendTypeIdentity(addrof out, declaration)
+    ret try out.build()
+..
+
 pub typeName(type nt.Type*) !$str:
     if type == none:
         throw "cannot lower an unresolved type"
     ..
     match type as value:
     case nt.Type.Pointer:
-        ret try strings.copy("ptr")
+        ret "ptr"
     case nt.Type.Slice:
-        ret try strings.copy("%type.slice")
+        ret "%type.slice"
     case nt.Type.Owned:
         ret try typeName(value.ofType)
     case nt.Type.Throwing:
         inner := try typeName(value.ofType)
         defer inner.free()
         if strings.compare(inner, "void"):
-            ret try strings.copy("{ %type.error }")
+            ret "{ %type.error }"
         ..
-        prefix := try strings.concat("{ %type.error, ", inner)
-        defer prefix.free()
-        ret try strings.concat(prefix, " }")
+        out := try builder.new()
+        defer out.free()
+        try out.appendBorrowed("{ %type.error, ")
+        try out.appendBorrowed(inner)
+        try out.appendBorrowed(" }")
+        ret try out.build()
     case nt.Type.Function:
-        ret try strings.copy("ptr")
+        ret "ptr"
     case nt.Type.CompilerKnown:
         throw "unresolved compiler-known type reached LLVM lowering"
+    case nt.Type.IntAny:
+        throw unresolvedNumericLoweringError()
+    case nt.Type.FloatAny:
+        throw unresolvedNumericLoweringError()
     case nt.Type.Void:
-        ret try strings.copy("void")
+        ret "void"
     case nt.Type.Named:
         if value.primitive != nt.PrimitiveType.Unresolved:
             ret try primitiveTypeName(value.primitive)
@@ -406,23 +668,15 @@ pub typeName(type nt.Type*) !$str:
         case dclr.DeclKind.Enum:
             ret try typeName(declarationKind.backing)
         case dclr.DeclKind.Struct:
-            identity := try typeIdentity(value.decl)
-            defer identity.free()
-            ret try strings.concat("%", identity)
+            ret try namedTypeName(value.decl)
         case dclr.DeclKind.Union:
-            identity := try typeIdentity(value.decl)
-            defer identity.free()
-            ret try strings.concat("%", identity)
+            ret try namedTypeName(value.decl)
         case dclr.DeclKind.UnionVariant:
-            identity := try typeIdentity(value.decl)
-            defer identity.free()
-            ret try strings.concat("%", identity)
+            ret try namedTypeName(value.decl)
         case dclr.DeclKind.Proto:
-            identity := try typeIdentity(value.decl)
-            defer identity.free()
-            ret try strings.concat("%", identity)
+            ret try namedTypeName(try coreRuntimeFunction("prototype"))
         case dclr.DeclKind.Function:
-            ret try strings.copy("ptr")
+            ret "ptr"
         case dclr.DeclKind.TypeParameter:
             throw try strings.concat("unsubstituted type parameter reached LLVM lowering: ", declarationKind.name)
         else:
@@ -438,22 +692,58 @@ pub typeName(type nt.Type*) !$str:
     ..
 ..
 
+loweredBorrowType(type nt.Type*) nt.Type*:
+    if type == none:
+        ret none
+    ..
+    match type as value:
+    case nt.Type.Owned:
+        ret loweredBorrowType(value.ofType)
+    else:
+        ret type
+    ..
+..
+
+loweredPointerTarget(type nt.Type*, depth u64) nt.Type*:
+    if type == none || depth > 32:
+        ret none
+    ..
+    match type as value:
+    case nt.Type.Owned:
+        ret loweredPointerTarget(value.ofType, depth + 1)
+    case nt.Type.Pointer:
+        ret value.toType
+    case nt.Type.Named:
+        if value.decl != none:
+            match value.decl.kind as declaration:
+            case dclr.DeclKind.Alias:
+                ret loweredPointerTarget(declaration.target, depth + 1)
+            else:
+                ret none
+            ..
+        ..
+        ret none
+    else:
+        ret none
+    ..
+..
+
 primitiveTypeName(primitive nt.PrimitiveType) !$str:
-    if primitive == nt.PrimitiveType.Pointer || primitive == nt.PrimitiveType.None: ret try strings.copy("ptr") ..
-    if primitive == nt.PrimitiveType.Void: ret try strings.copy("void") ..
-    if primitive == nt.PrimitiveType.Bool: ret try strings.copy("i1") ..
-    if primitive == nt.PrimitiveType.I8 || primitive == nt.PrimitiveType.U8: ret try strings.copy("i8") ..
-    if primitive == nt.PrimitiveType.I16 || primitive == nt.PrimitiveType.U16: ret try strings.copy("i16") ..
-    if primitive == nt.PrimitiveType.I32 || primitive == nt.PrimitiveType.U32: ret try strings.copy("i32") ..
-    if primitive == nt.PrimitiveType.I64 || primitive == nt.PrimitiveType.U64: ret try strings.copy("i64") ..
-    if primitive == nt.PrimitiveType.I128 || primitive == nt.PrimitiveType.U128: ret try strings.copy("i128") ..
-    if primitive == nt.PrimitiveType.F16: ret try strings.copy("half") ..
-    if primitive == nt.PrimitiveType.F32: ret try strings.copy("float") ..
-    if primitive == nt.PrimitiveType.F64: ret try strings.copy("double") ..
-    if primitive == nt.PrimitiveType.F128: ret try strings.copy("fp128") ..
-    if primitive == nt.PrimitiveType.String: ret try strings.copy("%type.str") ..
-    if primitive == nt.PrimitiveType.Error: ret try strings.copy("%type.error") ..
-    if primitive == nt.PrimitiveType.Slice: ret try strings.copy("%type.slice") ..
+    if primitive == nt.PrimitiveType.Pointer || primitive == nt.PrimitiveType.None: ret "ptr" ..
+    if primitive == nt.PrimitiveType.Void: ret "void" ..
+    if primitive == nt.PrimitiveType.Bool: ret "i1" ..
+    if primitive == nt.PrimitiveType.I8 || primitive == nt.PrimitiveType.U8: ret "i8" ..
+    if primitive == nt.PrimitiveType.I16 || primitive == nt.PrimitiveType.U16: ret "i16" ..
+    if primitive == nt.PrimitiveType.I32 || primitive == nt.PrimitiveType.U32: ret "i32" ..
+    if primitive == nt.PrimitiveType.I64 || primitive == nt.PrimitiveType.U64: ret "i64" ..
+    if primitive == nt.PrimitiveType.I128 || primitive == nt.PrimitiveType.U128: ret "i128" ..
+    if primitive == nt.PrimitiveType.F16: ret "half" ..
+    if primitive == nt.PrimitiveType.F32: ret "float" ..
+    if primitive == nt.PrimitiveType.F64: ret "double" ..
+    if primitive == nt.PrimitiveType.F128: ret "fp128" ..
+    if primitive == nt.PrimitiveType.String: ret "%type.str" ..
+    if primitive == nt.PrimitiveType.Error: ret "%type.error" ..
+    if primitive == nt.PrimitiveType.Slice: ret "%type.slice" ..
     throw "unresolved primitive type reached LLVM lowering"
 ..
 
@@ -518,12 +808,22 @@ defaultDestructorForType(type nt.Type*, depth u64) dclr.Decl*:
     case nt.Type.Templated:
         ret defaultDestructorForType(value.owner, depth + 1)
     case nt.Type.Owned:
+        if nt.isPrototypeValue(value.ofType, 0):
+            destructor, destructorError := coreRuntimeFunction("prototype.free")
+            if destructorError.ok():
+                ret destructor
+            ..
+        ..
         ret defaultDestructorForType(value.ofType, depth + 1)
     case nt.Type.Throwing:
         ret defaultDestructorForType(value.ofType, depth + 1)
     else:
         ret none
     ..
+..
+
+hasAutomaticDestructor(type nt.Type*) bool:
+    ret defaultDestructorForType(type, 0) != none || (gl.SAFETY_FEATURES_ENABLED && nt.hasBoxedPrototypeField(type, 0))
 ..
 
 declarationValueType(declaration dclr.Decl*) nt.Type*:
@@ -551,11 +851,9 @@ invalidateAutomaticDestruction(state LoweringState*, expression nt.Expr*) !void:
     match addrof node as value:
     case nt.Expr.Named:
         declaration := value.decl
-        if declaration != none && defaultDestructorForType(declarationValueType(declaration), 0) != none:
-            id := try strconv.formatUint(declaration.id)
-            defer id.free()
+        if declaration != none && hasAutomaticDestructor(declarationValueType(declaration)):
             try state.output.appendBorrowed("  store i1 false, ptr %destructor.live")
-            try state.output.appendCopy(id)
+            try state.output.appendUint(declaration.id)
             try state.output.appendBorrowed("\n")
         ..
     else:
@@ -584,9 +882,11 @@ statementDestructorDeclaration(statement nt.Stmt*) dclr.Decl*:
         expressionNode := nt.loadExpressionNode(value.expr)
         match addrof expressionNode as expression:
         case nt.Expr.VarDef:
-            if defaultDestructorForType(expression.type, 0) != none: ret expression.decl ..
+            if hasAutomaticDestructor(expression.type): ret expression.decl ..
         case nt.Expr.VarDefAssign:
-            if defaultDestructorForType(expression.type, 0) != none: ret expression.decl ..
+            if hasAutomaticDestructor(expression.type): ret expression.decl ..
+        case nt.Expr.VarDefAssignDestructure:
+            if hasAutomaticDestructor(declarationValueType(expression.valueDecl)): ret expression.valueDecl ..
         else:
             ret none
         ..
@@ -614,7 +914,13 @@ MatchBinding(
     parent MatchBinding*
 )
 
+ReflectionEmission(
+    output builder.Builder*
+    seen hm.HashMap[bool]*
+)
+
 LoweringState(
+    reflection ReflectionEmission*
     output builder.Builder*
     entryAllocas builder.Builder*
     entryInitializers builder.Builder*
@@ -643,6 +949,14 @@ LoweringState(
     nextTraceSite u64
 )
 
+CallArgumentSignature(
+    typeParams dclr.DeclArray
+    declaration dclr.Decl*
+    functionType nt.Type*
+    typeArgs nt.NodeArray[nt.Type*]
+    receiverOffset u64
+)
+
 # Fixed-size storage belongs in the entry block. Keeping allocation separate
 # from initialization lets the store remain on the control-flow path where the
 # value becomes live, while LLVM sees a canonical static alloca.
@@ -667,83 +981,78 @@ appendEntryAlloca(state LoweringState*, resultPrefix str, resultId str, type str
     try appendAlloca(state.entryAllocas, resultPrefix, resultId, type, count, alignment)
 ..
 
-appendTraceGlobalString(out builder.Builder*, name str, value str) !void:
-    length := try strconv.formatUint(value.countBytes() + 1)
-    defer length.free()
-    try out.appendBorrowed("@")
-    try out.appendCopy(name)
+ErrorOperand(
+    text str
+    valueId u64
+    isValue bool
+)
+
+appendErrorOperand(out builder.Builder*, operand ErrorOperand) !void:
+    if operand.isValue:
+        try out.appendBorrowed("%v")
+        try out.appendUint(operand.valueId)
+    else:
+        try out.appendCopy(operand.text)
+    ..
+..
+
+appendTraceGlobalString(out builder.Builder*, prefix str, namespace u64, value str) !void:
+    try out.appendBorrowed(prefix)
+    try out.appendUint(namespace)
     try out.appendBorrowed(" = private unnamed_addr constant [")
-    try out.appendCopy(length)
+    try out.appendUint(value.countBytes() + 1)
     try out.appendBorrowed(" x i8] c\"")
     try appendLLVMBytes(out, value)
     try out.appendBorrowed("\\00\", align 1\n")
 ..
 
-appendTracePush(state LoweringState*, errorValue str, position org.FilePos) !$str:
-    if state.tracePushSymbol.countBytes() == 0:
-        ret try strings.copy(errorValue)
+appendTraceSiteName(out builder.Builder*, namespace u64, serial u64) !void:
+    try out.appendBorrowed("@.magma.trace.site.")
+    try out.appendUint(namespace)
+    try out.appendBorrowed(".")
+    try out.appendUint(serial)
+..
+
+appendTracePush(state LoweringState*, errorValue ErrorOperand, position org.FilePos) !u64:
+    functionLength := state.traceFunction.countBytes()
+    fileLength := state.traceFile.countBytes()
+    serial := state.nextTraceSite
+    state.nextTraceSite = serial + 1
+    namespace := state.traceNamespaceHash
+    if serial == 0:
+        try appendTraceGlobalString(state.traceGlobals, "@.magma.trace.function.", namespace, state.traceFunction)
+        try appendTraceGlobalString(state.traceGlobals, "@.magma.trace.file.", namespace, state.traceFile)
     ..
-    functionLength := try strconv.formatUint(state.traceFunction.countBytes())
-    defer functionLength.free()
-    fileLength := try strconv.formatUint(state.traceFile.countBytes())
-    defer fileLength.free()
-    line := try strconv.formatUint(position.line)
-    defer line.free()
-    column := try strconv.formatUint(position.column)
-    defer column.free()
-    functionArrayLength := try strconv.formatUint(state.traceFunction.countBytes() + 1)
-    defer functionArrayLength.free()
-    fileArrayLength := try strconv.formatUint(state.traceFile.countBytes() + 1)
-    defer fileArrayLength.free()
-    serial := try strconv.formatUint(state.nextTraceSite)
-    defer serial.free()
-    state.nextTraceSite = state.nextTraceSite + 1
-    namespace := try strconv.formatUint(state.traceNamespaceHash)
-    defer namespace.free()
-    unique := try strings.concat(namespace, serial)
-    defer unique.free()
-    digest := try strconv.formatUint(hash.string(unique))
-    defer digest.free()
-    functionGlobal := try strings.concat(".magma.trace.function.", digest)
-    defer functionGlobal.free()
-    fileGlobal := try strings.concat(".magma.trace.file.", digest)
-    defer fileGlobal.free()
-    siteGlobal := try strings.concat(".magma.trace.site.", digest)
-    defer siteGlobal.free()
-    updatedErrorId := try strconv.formatUint(state.nextValue)
-    defer updatedErrorId.free()
-    state.nextValue = state.nextValue + 1
-    try appendTraceGlobalString(state.traceGlobals, functionGlobal, state.traceFunction)
-    try appendTraceGlobalString(state.traceGlobals, fileGlobal, state.traceFile)
-    try state.traceGlobals.appendBorrowed("@")
-    try state.traceGlobals.appendCopy(siteGlobal)
+    try appendTraceSiteName(state.traceGlobals, namespace, serial)
     try state.traceGlobals.appendBorrowed(" = private constant { ptr, i64, ptr, i64, i32, i32 } { ptr getelementptr inbounds ([")
-    try state.traceGlobals.appendCopy(functionArrayLength)
-    try state.traceGlobals.appendBorrowed(" x i8], ptr @")
-    try state.traceGlobals.appendCopy(functionGlobal)
+    try state.traceGlobals.appendUint(functionLength + 1)
+    try state.traceGlobals.appendBorrowed(" x i8], ptr @.magma.trace.function.")
+    try state.traceGlobals.appendUint(namespace)
     try state.traceGlobals.appendBorrowed(", i64 0, i64 0), i64 ")
-    try state.traceGlobals.appendCopy(functionLength)
+    try state.traceGlobals.appendUint(functionLength)
     try state.traceGlobals.appendBorrowed(", ptr getelementptr inbounds ([")
-    try state.traceGlobals.appendCopy(fileArrayLength)
-    try state.traceGlobals.appendBorrowed(" x i8], ptr @")
-    try state.traceGlobals.appendCopy(fileGlobal)
+    try state.traceGlobals.appendUint(fileLength + 1)
+    try state.traceGlobals.appendBorrowed(" x i8], ptr @.magma.trace.file.")
+    try state.traceGlobals.appendUint(namespace)
     try state.traceGlobals.appendBorrowed(", i64 0, i64 0), i64 ")
-    try state.traceGlobals.appendCopy(fileLength)
+    try state.traceGlobals.appendUint(fileLength)
     try state.traceGlobals.appendBorrowed(", i32 ")
-    try state.traceGlobals.appendCopy(line)
+    try state.traceGlobals.appendUint(position.line)
     try state.traceGlobals.appendBorrowed(", i32 ")
-    try state.traceGlobals.appendCopy(column)
+    try state.traceGlobals.appendUint(position.column)
     try state.traceGlobals.appendBorrowed(" }\n")
+    updatedErrorId := state.nextValue
+    state.nextValue = updatedErrorId + 1
     try state.output.appendBorrowed("  %v")
-    try state.output.appendCopy(updatedErrorId)
+    try state.output.appendUint(updatedErrorId)
     try state.output.appendBorrowed(" = call %type.error @")
     try state.output.appendCopy(state.tracePushSymbol)
     try state.output.appendBorrowed("(%type.error ")
-    try state.output.appendCopy(errorValue)
-    try state.output.appendBorrowed(", ptr @")
-    try state.output.appendCopy(siteGlobal)
+    try appendErrorOperand(state.output, errorValue)
+    try state.output.appendBorrowed(", ptr ")
+    try appendTraceSiteName(state.output, namespace, serial)
     try state.output.appendBorrowed(")\n")
-    ret try strings.concat("%v", updatedErrorId)
+    ret updatedErrorId
 ..
 
 setCurrentBlock(state LoweringState*, label str) !void:
@@ -794,10 +1103,8 @@ appendContextPointer(out builder.Builder*, state LoweringState*) !void:
     if state.hasContext:
         try out.appendBorrowed("%ctx.in")
     elif state.hasLocalContext:
-        id := try strconv.formatUint(state.localContextId)
-        defer id.free()
         try out.appendBorrowed("%slot")
-        try out.appendCopy(id)
+        try out.appendUint(state.localContextId)
     else:
         try out.appendBorrowed("@magma.context.root")
     ..
@@ -822,7 +1129,7 @@ appendLocalSlotAlloca(state LoweringState*, declaration dclr.Decl*, type nt.Type
     id := try strconv.formatUint(declaration.id)
     defer id.free()
     try appendEntryAlloca(state, "%slot", id, lowered, "", "")
-    if defaultDestructorForType(type, 0) != none:
+    if hasAutomaticDestructor(type):
         try appendEntryAlloca(state, "%destructor.live", id, "i1", "", "")
         try state.entryInitializers.appendBorrowed("  store i1 false, ptr %destructor.live")
         try state.entryInitializers.appendCopy(id)
@@ -831,7 +1138,7 @@ appendLocalSlotAlloca(state LoweringState*, declaration dclr.Decl*, type nt.Type
 ..
 
 appendArgumentDestructorState(entryAllocas builder.Builder*, entryInitializers builder.Builder*, declaration dclr.Decl*, type nt.Type*) !void:
-    if declaration == none || defaultDestructorForType(type, 0) == none:
+    if declaration == none || not hasAutomaticDestructor(type):
         ret
     ..
     id := try strconv.formatUint(declaration.id)
@@ -971,6 +1278,51 @@ throwingValueType(type nt.Type*) !nt.Type*:
     ..
 ..
 
+isStructType(type nt.Type*, depth u64) !bool:
+    if type == none || depth > 64:
+        ret false
+    ..
+    match type as value:
+    case nt.Type.Owned:
+        ret try isStructType(value.ofType, depth + 1)
+    case nt.Type.Templated:
+        ret try isStructType(value.owner, depth + 1)
+    case nt.Type.Named:
+        if value.decl == none:
+            ret false
+        ..
+        match value.decl.kind as kind:
+        case dclr.DeclKind.Struct:
+            ret true
+        case dclr.DeclKind.Alias:
+            ret try isStructType(kind.target, depth + 1)
+        else:
+            ret false
+        ..
+    else:
+        ret false
+    ..
+..
+
+usesThrowingStructOutPointer(type nt.Type*) !bool:
+    if FEATURE_THROWING_STRUCT_OUT_POINTER == false || type == none:
+        ret false
+    ..
+    match type as value:
+    case nt.Type.Throwing:
+        ret try isStructType(value.ofType, 0)
+    else:
+        ret false
+    ..
+..
+
+functionReturnType(type nt.Type*) !$str:
+    if try usesThrowingStructOutPointer(type):
+        ret try strings.copy("%type.error")
+    ..
+    ret try typeName(type)
+..
+
 isVoidType(type nt.Type*) !bool:
     lowered := try typeName(type)
     defer lowered.free()
@@ -1012,6 +1364,9 @@ expressionType(expression nt.Expr*) !nt.Type*:
         ret value.type
     case nt.Expr.VarDefAssign:
         if value.type == none: throw "variable assignment has no checked type in LLVM lowering" ..
+        ret value.type
+    case nt.Expr.TypeInfo:
+        if value.type == none: throw "typeinfo expression has no checked type in LLVM lowering" ..
         ret value.type
     case nt.Expr.Sizeof:
         if value.type == none: throw "sizeof expression has no checked type in LLVM lowering" ..
@@ -1062,9 +1417,7 @@ expressionSourcePosition(expression nt.Expr*) !org.FilePos:
 ..
 
 appendType(out builder.Builder*, type nt.Type*) !void:
-    lowered := try typeName(type)
-    defer lowered.free()
-    try out.appendCopy(lowered)
+    try out.appendOwned(try typeName(type))
 ..
 
 stringGlobalName(value str) !$str:
@@ -1094,42 +1447,269 @@ appendLLVMBytes(out builder.Builder*, value str) !void:
     ..
 ..
 
-emitStringGlobals(out builder.Builder*, file fctx.FileCtx*) !void:
-    for i := 0 to file.tokens.count():
-        token := try file.tokens.get(i)
-        if token.type != tokens.TkType.LIT_STR:
-            continue
+emitOneStringGlobal(out builder.Builder*, value str) !void:
+    length := value.countBytes() + 1
+    try out.appendBorrowed("@")
+    try out.appendOwned(try stringGlobalName(value))
+    try out.appendBorrowed(" = private unnamed_addr constant [")
+    try out.appendUint(length)
+    try out.appendBorrowed(" x i8] c\"")
+    try appendLLVMBytes(out, value)
+    try out.appendBorrowed("\\00\", align 1\n")
+..
+
+reflectionSymbol(key str, suffix str) !$str:
+    out := try builder.new()
+    defer out.free()
+    try out.appendBorrowed("@\".magma.typeinfo.")
+    try appendLLVMBytes(addrof out, key)
+    try out.appendBorrowed(".")
+    try out.appendCopy(suffix)
+    try out.appendBorrowed("\"")
+    ret try out.build()
+..
+
+appendReflectionTypeName(out builder.Builder*, type nt.Type*) !void:
+    match type as value:
+    case nt.Type.Named:
+        if value.decl != none:
+            match value.decl.kind as declaration:
+            case dclr.DeclKind.Alias:
+                try appendReflectionTypeName(out, declaration.target)
+            else:
+                try out.appendCopy(declarationName(value.decl))
+            ..
+            ret
         ..
-        duplicate := false
-        for j := 0 to i:
-            prior := try file.tokens.get(j)
-            if prior.type == tokens.TkType.LIT_STR && strings.compare(prior.repr, token.repr):
-                duplicate = true
-                break
+        if value.name != none:
+            match value.name as name:
+            case nt.Name.Simple:
+                try out.appendCopy(name.name)
+                ret
+            else:
+                type = type
             ..
         ..
-        if duplicate:
+    case nt.Type.Pointer:
+        try appendReflectionTypeName(out, value.toType)
+        try out.appendBorrowed("*")
+        ret
+    case nt.Type.Slice:
+        try appendReflectionTypeName(out, value.ofType)
+        try out.appendBorrowed("[]")
+        ret
+    case nt.Type.Templated:
+        try appendReflectionTypeName(out, value.owner)
+        try out.appendBorrowed("[")
+        for i := 0 to value.args.count():
+            if i != 0:
+                try out.appendBorrowed(", ")
+            ..
+            try appendReflectionTypeName(out, try value.args.get(i))
+        ..
+        try out.appendBorrowed("]")
+        ret
+    case nt.Type.Owned:
+        try out.appendBorrowed("$")
+        try appendReflectionTypeName(out, value.ofType)
+        ret
+    case nt.Type.Throwing:
+        try out.appendBorrowed("!")
+        try appendReflectionTypeName(out, value.ofType)
+        ret
+    else:
+        type = type
+    ..
+    try out.appendOwned(try typeName(type))
+..
+
+reflectionName(type nt.Type*) !$str:
+    out := try builder.new()
+    defer out.free()
+    try appendReflectionTypeName(addrof out, type)
+    ret try out.build()
+..
+
+emitReflectionName(globals builder.Builder*, record builder.Builder*, symbol str, name str) !void:
+    try globals.appendCopy(symbol)
+    try globals.appendBorrowed(" = private unnamed_addr constant [")
+    try globals.appendUint(name.countBytes() + 1)
+    try globals.appendBorrowed(" x i8] c\"")
+    try appendLLVMBytes(globals, name)
+    try globals.appendBorrowed("\\00\", align 1\n")
+
+    try record.appendBorrowed("%type.str { ptr ")
+    try record.appendCopy(symbol)
+    try record.appendBorrowed(", i64 ")
+    try record.appendUint(name.countBytes())
+    try record.appendBorrowed(", ptr null, ptr null }")
+..
+
+const REFLECTION_FIELD_IR str = "{ %type.str, ptr, i64, i64, i64 }"
+
+emitReflectionField(reflection ReflectionEmission*, fields builder.Builder*, key str, index u64, name str, type nt.Type*, offset u64) !u64:
+    layout := try layoutOfType(type, 0)
+    fieldOffset := fieldPlacement(offset, layout)
+    descriptor := try emitTypeInfo(reflection, type)
+    defer descriptor.free()
+    indexText := try strconv.formatUint(index)
+    defer indexText.free()
+    nameSymbol := try reflectionSymbol(key, indexText)
+    defer nameSymbol.free()
+
+    if index != 0:
+        try fields.appendBorrowed(", ")
+    ..
+    try fields.appendBorrowed(REFLECTION_FIELD_IR)
+    try fields.appendBorrowed(" { ")
+    try emitReflectionName(reflection.output, fields, nameSymbol, name)
+    try fields.appendBorrowed(", ptr ")
+    try fields.appendCopy(descriptor)
+    try fields.appendBorrowed(", i64 ")
+    try fields.appendUint(fieldOffset)
+    try fields.appendBorrowed(", i64 ")
+    try fields.appendUint(layout.size)
+    try fields.appendBorrowed(", i64 ")
+    try fields.appendUint(layout.alignment)
+    try fields.appendBorrowed(" }")
+    ret fieldOffset + layout.size
+..
+
+emitReflectionFields(reflection ReflectionEmission*, fields builder.Builder*, key str, type nt.Type*) !u64:
+    offset u64 = 0
+    match type as value:
+    case nt.Type.Named:
+        if value.decl == none:
+            ret 0
+        ..
+        match value.decl.kind as declaration:
+        case dclr.DeclKind.Struct:
+            for i := 0 to declaration.fields.count():
+                field := try declaration.fields.get(i)
+                match field.kind as member:
+                case dclr.DeclKind.Field:
+                    offset = try emitReflectionField(reflection, fields, key, i, member.name, member.type, offset)
+                else:
+                    throw "non-field declaration in reflection layout"
+                ..
+            ..
+            ret declaration.fields.count()
+        else:
+            ret 0
+        ..
+    case nt.Type.Templated:
+        header := try specializedStructHeader(type)
+        for i := 0 to header.fields.count():
+            expression := nt.loadExpressionNode(try header.fields.get(i))
+            match addrof expression as member:
+            case nt.Expr.VarDef:
+                offset = try emitReflectionField(reflection, fields, key, i, member.name, member.type, offset)
+            else:
+                throw "specialized structure contains a non-field"
+            ..
+        ..
+        ret header.fields.count()
+    else:
+        ret 0
+    ..
+..
+
+emitTypeInfo(reflection ReflectionEmission*, type nt.Type*) !$str:
+    match type as value:
+    case nt.Type.Named:
+        if value.decl != none:
+            match value.decl.kind as declaration:
+            case dclr.DeclKind.Alias:
+                ret try emitTypeInfo(reflection, declaration.target)
+            else:
+                type = type
+            ..
+        ..
+    else:
+        type = type
+    ..
+
+    keyBuilder := try builder.new()
+    defer keyBuilder.free()
+    try appendTypeKey(addrof keyBuilder, type, 0)
+    key := try keyBuilder.build()
+    defer key.free()
+    symbol := try reflectionSymbol(key, "descriptor")
+    onerror symbol.free()
+    if reflection.seen.contains(key):
+        ret move symbol
+    ..
+    try reflection.seen.setBorrowed(key, true)
+
+    layout := try layoutOfType(type, 0)
+    fields := try builder.new()
+    defer fields.free()
+    count := try emitReflectionFields(reflection, addrof fields, key, type)
+    table := try reflectionSymbol(key, "fields")
+    defer table.free()
+    out := reflection.output
+    if count != 0:
+        try out.appendCopy(table)
+        try out.appendBorrowed(" = private constant [")
+        try out.appendUint(count)
+        try out.appendBorrowed(" x ")
+        try out.appendBorrowed(REFLECTION_FIELD_IR)
+        try out.appendBorrowed("] [")
+        try out.appendOwned(try fields.build())
+        try out.appendBorrowed("]\n")
+    ..
+    name := try reflectionName(type)
+    defer name.free()
+    nameSymbol := try reflectionSymbol(key, "name")
+    defer nameSymbol.free()
+    record := try builder.new()
+    defer record.free()
+    try emitReflectionName(out, addrof record, nameSymbol, name)
+    try out.appendCopy(symbol)
+    try out.appendBorrowed(" = linkonce_odr constant { %type.str, i64, i64, %type.slice } { ")
+    try out.appendOwned(try record.build())
+    try out.appendBorrowed(", i64 ")
+    try out.appendUint(layout.size)
+    try out.appendBorrowed(", i64 ")
+    try out.appendUint(layout.alignment)
+    try out.appendBorrowed(", %type.slice ")
+    if count == 0:
+        try out.appendBorrowed("zeroinitializer")
+    else:
+        try out.appendBorrowed("{ ptr ")
+        try out.appendCopy(table)
+        try out.appendBorrowed(", i64 ")
+        try out.appendUint(count)
+        try out.appendBorrowed(" }")
+    ..
+    try out.appendBorrowed(" }\n")
+    ret move symbol
+..
+
+emitStringGlobals(out builder.Builder*, file fctx.FileCtx*) !void:
+    seen := try hm.new[bool](8, none)
+    defer seen.free()
+    for i := 0 to file.tokens.count():
+        token := try file.tokens.get(i)
+        if token.type != tokens.TkType.LIT_STR || seen.contains(token.repr):
             continue
         ..
-        name := try stringGlobalName(token.repr)
-        defer name.free()
-        length := try strconv.formatUint(token.repr.countBytes() + 1)
-        defer length.free()
-        try out.appendBorrowed("@")
-        try out.appendCopy(name)
-        try out.appendBorrowed(" = private unnamed_addr constant [")
-        try out.appendCopy(length)
-        try out.appendBorrowed(" x i8] c\"")
-        try appendLLVMBytes(out, token.repr)
-        try out.appendBorrowed("\\00\", align 1\n")
+        try seen.setBorrowed(token.repr, true)
+        try emitOneStringGlobal(out, token.repr)
+    ..
+    for i := 0 to file.syntheticStrings.count():
+        value := try file.syntheticStrings.get(i)
+        if seen.contains(value):
+            continue
+        ..
+        try seen.setBorrowed(value, true)
+        try emitOneStringGlobal(out, value)
     ..
 ..
 
 appendStringConstant(out builder.Builder*, value str) !void:
-    constant := try stringConstantValue(value)
-    defer constant.free()
     try out.appendBorrowed("%type.str ")
-    try out.appendCopy(constant)
+    try out.appendOwned(try stringConstantValue(value))
 ..
 
 stringConstantValue(value str) !$str:
@@ -1152,7 +1732,7 @@ stringConstantValue(value str) !$str:
     ret try strings.concat(fifth, ", ptr null, ptr null }")
 ..
 
-emitGlobalStructValue(out builder.Builder*, constructor dclr.Decl*, args nt.NodeArray[nt.Expr*]) !void:
+emitGlobalStructValue(out builder.Builder*, reflection ReflectionEmission*, constructor dclr.Decl*, args nt.NodeArray[nt.Expr*]) !void:
     match constructor.kind as constructorKind:
     case dclr.DeclKind.Struct:
         try out.appendBorrowed("{")
@@ -1184,9 +1764,7 @@ emitGlobalStructValue(out builder.Builder*, constructor dclr.Decl*, args nt.Node
                     ..
                 ..
                 if fieldInitializer != none:
-                    constant := try emitConstantExpression(fieldInitializer)
-                    defer constant.free()
-                    try out.appendCopy(constant)
+                    try out.appendOwned(try emitConstantExpression(reflection, fieldInitializer))
                 else:
                     try out.appendBorrowed("zeroinitializer")
                 ..
@@ -1200,7 +1778,7 @@ emitGlobalStructValue(out builder.Builder*, constructor dclr.Decl*, args nt.Node
     ..
 ..
 
-emitGlobalArrayValue(out builder.Builder*, symbol str, array nt.Expr.Array*, args nt.NodeArray[nt.Expr*]) !void:
+emitGlobalArrayValue(out builder.Builder*, reflection ReflectionEmission*, symbol str, array nt.Expr.Array*, args nt.NodeArray[nt.Expr*]) !void:
     if array.length == none || not array.hasResolvedLength:
         throw "global array constructor has no checked fixed length"
     ..
@@ -1261,9 +1839,7 @@ emitGlobalArrayValue(out builder.Builder*, symbol str, array nt.Expr.Array*, arg
         if selected == none:
             try out.appendBorrowed("zeroinitializer")
         else:
-            constant := try emitConstantExpression(selected)
-            defer constant.free()
-            try out.appendCopy(constant)
+            try out.appendOwned(try emitConstantExpression(reflection, selected))
         ..
     ..
     try out.appendBorrowed("]")
@@ -1282,6 +1858,9 @@ declarationLinkName(declaration dclr.Decl*) !$str:
     ..
     if declaration.externalName != "":
         ret try strings.copy(declaration.externalName)
+    ..
+    if declaration.exportName != "":
+        ret try strings.copy(declaration.exportName)
     ..
     ret try symbolName(declaration)
 ..
@@ -1343,13 +1922,11 @@ typeNoContext(type nt.Type*) !bool:
 ..
 
 appendArgumentName(out builder.Builder*, declaration dclr.Decl*) !void:
-    id := try strconv.formatUint(declaration.id)
-    defer id.free()
     try out.appendBorrowed("%arg")
-    try out.appendCopy(id)
+    try out.appendUint(declaration.id)
 ..
 
-emitConstantStructConstructor(declaration dclr.Decl*, args nt.NodeArray[nt.Expr*]) !$str:
+emitConstantStructConstructor(reflection ReflectionEmission*, declaration dclr.Decl*, args nt.NodeArray[nt.Expr*]) !$str:
     structure := declaration.kind
     fields dclr.DeclArray
     match structure as kind:
@@ -1383,13 +1960,9 @@ emitConstantStructConstructor(declaration dclr.Decl*, args nt.NodeArray[nt.Expr*
                 ..
             ..
             if selected == none: throw "constant structure field has no initializer" ..
-            fieldType := try typeName(field.type)
-            defer fieldType.free()
-            constant := try emitConstantExpression(selected)
-            defer constant.free()
-            try out.appendCopy(fieldType)
+            try out.appendOwned(try typeName(field.type))
             try out.appendBorrowed(" ")
-            try out.appendCopy(constant)
+            try out.appendOwned(try emitConstantExpression(reflection, selected))
         else:
             throw "constant structure contains a non-field declaration"
         ..
@@ -1399,7 +1972,7 @@ emitConstantStructConstructor(declaration dclr.Decl*, args nt.NodeArray[nt.Expr*
     ret move result
 ..
 
-emitConstantExpression(expression nt.Expr*) !$str:
+emitConstantExpression(reflection ReflectionEmission*, expression nt.Expr*) !$str:
     node := nt.loadExpressionNode(expression)
     match addrof node as value:
     case nt.Expr.Zero:
@@ -1431,6 +2004,8 @@ emitConstantExpression(expression nt.Expr*) !$str:
         else:
             throw "unsupported compile-time constant in LLVM lowering"
         ..
+    case nt.Expr.TypeInfo:
+        ret try emitTypeInfo(reflection, value.operand)
     case nt.Expr.Sizeof:
         lowered := try typeName(value.operand)
         defer lowered.free()
@@ -1443,19 +2018,19 @@ emitConstantExpression(expression nt.Expr*) !$str:
         ..
         ret try strings.copy(value.resolvedValue)
     case nt.Expr.Move:
-        ret try emitConstantExpression(value.operand)
+        ret try emitConstantExpression(reflection, value.operand)
     case nt.Expr.Assign:
-        ret try emitConstantExpression(value.expr)
+        ret try emitConstantExpression(reflection, value.expr)
     case nt.Expr.VarDefAssign:
-        ret try emitConstantExpression(value.assignment)
+        ret try emitConstantExpression(reflection, value.assignment)
     case nt.Expr.IndirectCall:
         if value.callKind == nt.CallKind.StructConstructor && value.target != none:
-            ret try emitConstantStructConstructor(value.target, value.args)
+            ret try emitConstantStructConstructor(reflection, value.target, value.args)
         ..
         throw "global constant call has no checked struct-constructor classification"
     case nt.Expr.TemplatedIndirectCall:
         if value.callKind == nt.CallKind.StructConstructor && value.target != none:
-            ret try emitConstantStructConstructor(value.target, value.args)
+            ret try emitConstantStructConstructor(reflection, value.target, value.args)
         ..
         throw "global templated constant call has no checked struct-constructor classification"
     case nt.Expr.Named:
@@ -1465,7 +2040,7 @@ emitConstantExpression(expression nt.Expr*) !$str:
         match value.decl.kind as declarationKind:
         case dclr.DeclKind.Variable:
             if declarationKind.isConst && declarationKind.initializer != none:
-                ret try emitConstantExpression(declarationKind.initializer)
+                ret try emitConstantExpression(reflection, declarationKind.initializer)
             ..
             if declarationKind.isGlobal || (try isModuleVariable(value.decl)):
                 symbol := try symbolName(value.decl)
@@ -1478,7 +2053,7 @@ emitConstantExpression(expression nt.Expr*) !$str:
             ret try strings.concat("@", symbol)
         case dclr.DeclKind.EnumVariant:
             if value.decl.enumInitializer != none:
-                ret try emitConstantExpression(value.decl.enumInitializer)
+                ret try emitConstantExpression(reflection, value.decl.enumInitializer)
             ..
             ret try strconv.formatUint(value.decl.enumIndex)
         else:
@@ -1489,12 +2064,12 @@ emitConstantExpression(expression nt.Expr*) !$str:
         if value.decl == none:
             throw "unresolved enum variant in compile-time constant"
         ..
-        ret try enumVariantValue(value.decl)
+        ret try enumVariantValue(reflection, value.decl)
     case nt.Expr.InferredStructConstructor:
         if value.decl == none:
             throw "unresolved inferred struct constructor in compile-time constant"
         ..
-        ret try emitConstantStructConstructor(value.decl, value.args)
+        ret try emitConstantStructConstructor(reflection, value.decl, value.args)
     case nt.Expr.MemberAccess:
         declaration dclr.Decl* = none
         memberNode := nt.loadExpressionNode(value.member)
@@ -1519,7 +2094,7 @@ emitConstantExpression(expression nt.Expr*) !$str:
                 ret try strings.concat("@", symbol)
             ..
         case dclr.DeclKind.EnumVariant:
-            ret try enumVariantValue(declaration)
+            ret try enumVariantValue(reflection, declaration)
         else:
             declaration = declaration
         ..
@@ -1530,12 +2105,12 @@ emitConstantExpression(expression nt.Expr*) !$str:
         throw "array expression is not a compile-time LLVM constant"
     case nt.Expr.DirectCall:
         if value.callKind == nt.CallKind.StructConstructor && value.decl != none:
-            ret try emitConstantStructConstructor(value.decl, value.args)
+            ret try emitConstantStructConstructor(reflection, value.decl, value.args)
         ..
         throw "direct constant call has no checked struct-constructor classification"
     case nt.Expr.TemplatedDirectCall:
         if value.callKind == nt.CallKind.StructConstructor && value.decl != none:
-            ret try emitConstantStructConstructor(value.decl, value.args)
+            ret try emitConstantStructConstructor(reflection, value.decl, value.args)
         ..
         throw "templated direct constant call has no checked struct-constructor classification"
     case nt.Expr.GenericApply:
@@ -1549,17 +2124,31 @@ emitConstantExpression(expression nt.Expr*) !$str:
     ..
 ..
 
-enumVariantValue(declaration dclr.Decl*) !$str:
+enumVariantValue(reflection ReflectionEmission*, declaration dclr.Decl*) !$str:
     if declaration == none:
         throw "enum variant has no checked declaration"
     ..
     if declaration.enumInitializer != none:
-        ret try emitConstantExpression(declaration.enumInitializer)
+        ret try emitConstantExpression(reflection, declaration.enumInitializer)
     ..
     ret try strconv.formatUint(declaration.enumIndex)
 ..
 
-emitResolvedCall(state LoweringState*, kind nt.CallKind, target dclr.Decl*, owner nt.Expr*, resultType nt.Type*, args nt.NodeArray[nt.Expr*], typeArgs nt.NodeArray[nt.Type*]) !$str:
+emitResolvedCall(state LoweringState*, position org.FilePos, kind nt.CallKind, target dclr.Decl*, owner nt.Expr*, resultType nt.Type*, args nt.NodeArray[nt.Expr*], typeArgs nt.NodeArray[nt.Type*]) !$str:
+    result, loweringError := emitResolvedCallImpl(state, kind, target, owner, resultType, args, typeArgs)
+    if loweringError.nok():
+        if loweringError.code() == ERR_MISSING_LOWERING_TYPE_PARAMETER:
+            file := try gl.files.get(state.traceFile)
+            site := LoweringDiagnosticSite(position=position, hasSourceSpan=false, sourceStart=0, sourceEnd=0)
+            try logMissingLoweringTypeParameter(file, site, loweringError)
+            throw errs.failure("LLVM lowering stopped after reporting an unresolved generic type parameter")
+        ..
+        throw loweringError
+    ..
+    ret move result
+..
+
+emitResolvedCallImpl(state LoweringState*, kind nt.CallKind, target dclr.Decl*, owner nt.Expr*, resultType nt.Type*, args nt.NodeArray[nt.Expr*], typeArgs nt.NodeArray[nt.Type*]) !$str:
     if kind == nt.CallKind.ProtoImpl || kind == nt.CallKind.ProtoImplBorrow:
         ret try emitProtoImplementation(state, owner, resultType)
     ..
@@ -1600,7 +2189,8 @@ emitResolvedCall(state LoweringState*, kind nt.CallKind, target dclr.Decl*, owne
         if typeArgs.count() != 0:
             specialization := try loweredSpecializationSymbol(state, target, typeArgs)
             defer specialization.free()
-            ret try emitCallSymbol(state, resultType, specialization, args, false, try declarationNoContext(target))
+            signature := CallArgumentSignature(typeParams=dclr.emptyDeclArray(), declaration=target, functionType=none, typeArgs=typeArgs, receiverOffset=0)
+            ret try emitCallSymbol(state, resultType, specialization, args, signature, false, try declarationNoContext(target))
         ..
         match target.kind as functionKind:
         case dclr.DeclKind.Function:
@@ -1615,7 +2205,8 @@ emitResolvedCall(state LoweringState*, kind nt.CallKind, target dclr.Decl*, owne
     if kind == nt.CallKind.Indirect:
         callee := try emitExpr(state, owner)
         defer callee.free()
-        ret try emitCallSymbol(state, resultType, callee, args, true, try typeNoContext(try expressionType(owner)))
+        signature := CallArgumentSignature(typeParams=dclr.emptyDeclArray(), declaration=none, functionType=try expressionType(owner), typeArgs=nt.emptyTypeArray(), receiverOffset=0)
+        ret try emitCallSymbol(state, resultType, callee, args, signature, true, try typeNoContext(try expressionType(owner)))
     ..
     throw "call reached LLVM lowering without a checked call classification"
 ..
@@ -1638,10 +2229,8 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         case nt.Literal.String:
             name := try stringGlobalName(literal.value)
             defer name.free()
-            arrayLength := try strconv.formatUint(literal.value.countBytes() + 1)
-            defer arrayLength.free()
-            byteCount := try strconv.formatUint(literal.value.countBytes())
-            defer byteCount.free()
+            arrayLength := literal.value.countBytes() + 1
+            byteCount := literal.value.countBytes()
             firstId := try strconv.formatUint(state.nextValue)
             defer firstId.free()
             state.nextValue = state.nextValue + 1
@@ -1651,7 +2240,7 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
             try state.output.appendBorrowed("  %v")
             try state.output.appendCopy(firstId)
             try state.output.appendBorrowed(" = insertvalue %type.str zeroinitializer, ptr getelementptr inbounds ([")
-            try state.output.appendCopy(arrayLength)
+            try state.output.appendUint(arrayLength)
             try state.output.appendBorrowed(" x i8], ptr @")
             try state.output.appendCopy(name)
             try state.output.appendBorrowed(", i64 0, i64 0), 0\n  %v")
@@ -1659,7 +2248,7 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
             try state.output.appendBorrowed(" = insertvalue %type.str %v")
             try state.output.appendCopy(firstId)
             try state.output.appendBorrowed(", i64 ")
-            try state.output.appendCopy(byteCount)
+            try state.output.appendUint(byteCount)
             try state.output.appendBorrowed(", 1\n")
             ret try strings.concat("%v", secondId)
         case nt.Literal.Char8:
@@ -1696,10 +2285,8 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
             if state.hasContext:
                 try state.output.appendBorrowed("%ctx.in")
             elif state.hasLocalContext:
-                localId := try strconv.formatUint(state.localContextId)
-                defer localId.free()
                 try state.output.appendBorrowed("%slot")
-                try state.output.appendCopy(localId)
+                try state.output.appendUint(state.localContextId)
             else:
                 throw "implicit context binding has no storage in this function"
             ..
@@ -1747,8 +2334,6 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         ..
         match value.decl.kind as declarationKind:
         case dclr.DeclKind.Argument:
-            argumentId := try strconv.formatUint(value.decl.id)
-            defer argumentId.free()
             argumentType := try typeName(value.type)
             defer argumentType.free()
             loadedId := try strconv.formatUint(state.nextValue)
@@ -1759,12 +2344,12 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
             try state.output.appendBorrowed(" = load ")
             try state.output.appendCopy(argumentType)
             try state.output.appendBorrowed(", ptr %slot")
-            try state.output.appendCopy(argumentId)
+            try state.output.appendUint(value.decl.id)
             try state.output.appendBorrowed("\n")
             ret try strings.concat("%v", loadedId)
         case dclr.DeclKind.Variable:
             if declarationKind.isConst && declarationKind.initializer != none:
-                ret try emitConstantExpression(declarationKind.initializer)
+                ret try emitConstantExpression(state.reflection, declarationKind.initializer)
             ..
             if declarationKind.isGlobal || (try isModuleVariable(value.decl)):
                 symbol := try symbolName(value.decl)
@@ -1783,8 +2368,6 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
                 try state.output.appendBorrowed("\n")
                 ret try strings.concat("%v", tempId)
             ..
-            localId := try strconv.formatUint(value.decl.id)
-            defer localId.free()
             localType := try typeName(value.type)
             defer localType.free()
             loadedId := try strconv.formatUint(state.nextValue)
@@ -1795,7 +2378,7 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
             try state.output.appendBorrowed(" = load ")
             try state.output.appendCopy(localType)
             try state.output.appendBorrowed(", ptr %slot")
-            try state.output.appendCopy(localId)
+            try state.output.appendUint(value.decl.id)
             try state.output.appendBorrowed("\n")
             ret try strings.concat("%v", loadedId)
         case dclr.DeclKind.Function:
@@ -1803,7 +2386,7 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
             defer symbol.free()
             ret try strings.concat("@", symbol)
         case dclr.DeclKind.EnumVariant:
-            ret try enumVariantValue(value.decl)
+            ret try enumVariantValue(state.reflection, value.decl)
         else:
             throw "LLVM value lowering currently supports variables, arguments, and functions"
         ..
@@ -1811,7 +2394,7 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         if value.decl == none:
             throw "unresolved enum variant reached LLVM lowering"
         ..
-        ret try enumVariantValue(value.decl)
+        ret try enumVariantValue(state.reflection, value.decl)
     case nt.Expr.InferredStructConstructor:
         if value.decl == none:
             throw "unresolved inferred struct constructor reached LLVM lowering"
@@ -1830,7 +2413,7 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
                 defer symbol.free()
                 ret try strings.concat("@", symbol)
             case dclr.DeclKind.EnumVariant:
-                ret try enumVariantValue(memberValue.decl)
+                ret try enumVariantValue(state.reflection, memberValue.decl)
             case dclr.DeclKind.Variable:
                 if declarationKind.isGlobal || (try isModuleVariable(memberValue.decl)):
                     symbol := try symbolName(memberValue.decl)
@@ -1910,12 +2493,10 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         ..
         localType := try loweredTypeName(state, value.type)
         defer localType.free()
-        localId := try strconv.formatUint(value.decl.id)
-        defer localId.free()
         try state.output.appendBorrowed("  store ")
         try state.output.appendCopy(localType)
         try state.output.appendBorrowed(" zeroinitializer, ptr %slot")
-        try state.output.appendCopy(localId)
+        try state.output.appendUint(value.decl.id)
         try state.output.appendBorrowed("\n")
         ret try strings.copy("")
     case nt.Expr.VarDefAssign:
@@ -1937,8 +2518,7 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
             assignedNode := nt.loadExpressionNode(value.assignment)
             match addrof assignedNode as arrayInitializer:
             case nt.Expr.Array:
-                sliceNode := nt.Type.Slice(ofType=arrayInitializer.type).proto[nt.Node]()
-                localType = try sliceNode.implBorrow[nt.Type]()
+                localType = try storeLoweredType(nt.Type.Slice(ofType=arrayInitializer.type))
                 value.type = localType
                 value.decl.declType = localType
                 match value.decl.kind as declarationKind:
@@ -1996,7 +2576,7 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         try state.output.appendBorrowed(", ptr %slot")
         try state.output.appendCopy(id)
         try state.output.appendBorrowed("\n")
-        if defaultDestructorForType(localType, 0) != none:
+        if hasAutomaticDestructor(localType):
             try state.output.appendBorrowed("  store i1 true, ptr %destructor.live")
             try state.output.appendCopy(id)
             try state.output.appendBorrowed("\n")
@@ -2087,6 +2667,10 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         try state.output.appendCopy(payloadId)
         try state.output.appendBorrowed(", ptr %slot")
         try state.output.appendCopy(valueSlot)
+        if hasAutomaticDestructor(innerType):
+            try state.output.appendBorrowed("\n  store i1 true, ptr %destructor.live")
+            try state.output.appendCopy(valueSlot)
+        ..
         try state.output.appendBorrowed("\n  br label %")
         try state.output.appendCopy(endLabel)
         try state.output.appendBorrowed("\n")
@@ -2118,8 +2702,12 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         assigneeNode := nt.loadExpressionNode(value.assignee)
         match addrof assigneeNode as assignee:
         case nt.Expr.Named:
-            if assignee.decl != none && defaultDestructorForType(declarationValueType(assignee.decl), 0) != none:
+            if assignee.decl != none && hasAutomaticDestructor(declarationValueType(assignee.decl)):
                 try emitAutomaticDestructor(state, assignee.decl)
+            ..
+        case nt.Expr.MemberAccess:
+            if nt.hasBoxedPrototypeField(targetType, 0):
+                try emitDestructorAt(state, targetType, pointer)
             ..
         else:
             assigneeNode = assigneeNode
@@ -2133,11 +2721,9 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         try state.output.appendBorrowed("\n")
         match addrof assigneeNode as initialized:
         case nt.Expr.Named:
-            if initialized.decl != none && defaultDestructorForType(declarationValueType(initialized.decl), 0) != none:
-                id := try strconv.formatUint(initialized.decl.id)
-                defer id.free()
+            if initialized.decl != none && hasAutomaticDestructor(declarationValueType(initialized.decl)):
                 try state.output.appendBorrowed("  store i1 true, ptr %destructor.live")
-                try state.output.appendCopy(id)
+                try state.output.appendUint(initialized.decl.id)
                 try state.output.appendBorrowed("\n")
             ..
         else:
@@ -2151,18 +2737,18 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         if value.decl != none && value.decl.defaultDestructor && value.args.count() > 0:
             try invalidateAutomaticDestructionForCall(state, value.decl, try value.args.get(0))
         ..
-        ret try emitResolvedCall(state, value.callKind, value.decl, none, value.type, value.args, value.typeArgs)
+        ret try emitResolvedCall(state, value.sourcePos, value.callKind, value.decl, none, value.type, value.args, value.typeArgs)
     case nt.Expr.TemplatedDirectCall:
         if value.decl != none && value.decl.defaultDestructor && value.args.count() > 0:
             try invalidateAutomaticDestructionForCall(state, value.decl, try value.args.get(0))
         ..
-        ret try emitResolvedCall(state, value.callKind, value.decl, none, value.type, value.args, value.typeArgs)
+        ret try emitResolvedCall(state, value.sourcePos, value.callKind, value.decl, none, value.type, value.args, value.typeArgs)
     case nt.Expr.IndirectCall:
         try invalidateAutomaticDestructionForCall(state, value.target, value.owner)
-        ret try emitResolvedCall(state, value.callKind, value.target, value.owner, value.type, value.args, value.typeArgs)
+        ret try emitResolvedCall(state, value.sourcePos, value.callKind, value.target, value.owner, value.type, value.args, value.typeArgs)
     case nt.Expr.TemplatedIndirectCall:
         try invalidateAutomaticDestructionForCall(state, value.target, value.owner)
-        ret try emitResolvedCall(state, value.callKind, value.target, value.owner, value.type, value.args, value.typeArgs)
+        ret try emitResolvedCall(state, value.sourcePos, value.callKind, value.target, value.owner, value.type, value.args, value.typeArgs)
     case nt.Expr.GenericApply:
         ownerNode := nt.loadExpressionNode(value.owner)
         match addrof ownerNode as ownerValue:
@@ -2183,8 +2769,7 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         defer content.free()
         arrayLength := try strconv.formatUint(content.countBytes() + 1)
         defer arrayLength.free()
-        byteCount := try strconv.formatUint(content.countBytes())
-        defer byteCount.free()
+        byteCount := content.countBytes()
         storageId := try strconv.formatUint(state.nextValue)
         defer storageId.free()
         state.nextValue = state.nextValue + 1
@@ -2227,9 +2812,12 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         try state.output.appendBorrowed(" = insertvalue %type.str %v")
         try state.output.appendCopy(firstId)
         try state.output.appendBorrowed(", i64 ")
-        try state.output.appendCopy(byteCount)
+        try state.output.appendUint(byteCount)
         try state.output.appendBorrowed(", 1\n")
         ret try strings.concat("%v", secondId)
+    case nt.Expr.TypeInfo:
+        concrete := try loweredConcreteType(state, value.operand)
+        ret try emitTypeInfo(state.reflection, concrete)
     case nt.Expr.Sizeof:
         lowered := try loweredTypeName(state, value.operand)
         defer lowered.free()
@@ -2238,12 +2826,39 @@ emitExpr(state LoweringState*, expression nt.Expr*) !$str:
         middle := try strings.concat(prefix, ", ptr null, i64 1) to i64)")
         ret move middle
     case nt.Expr.Move:
+        operandType := try expressionType(value.operand)
+        operand := nt.loadExpressionNode(value.operand)
+        match addrof operand as place:
+        case nt.Expr.MemberAccess:
+            if nt.hasBoxedPrototypeField(operandType, 0):
+                address := try emitLValuePointer(state, value.operand)
+                defer address.free()
+                typeText := try loweredTypeName(state, operandType)
+                defer typeText.free()
+                id := try strconv.formatUint(state.nextValue)
+                defer id.free()
+                state.nextValue = state.nextValue + 1
+                try state.output.appendBorrowed("  %v")
+                try state.output.appendCopy(id)
+                try state.output.appendBorrowed(" = load ")
+                try state.output.appendCopy(typeText)
+                try state.output.appendBorrowed(", ptr ")
+                try state.output.appendCopy(address)
+                try state.output.appendBorrowed("\n  store ")
+                try state.output.appendCopy(typeText)
+                try state.output.appendBorrowed(" zeroinitializer, ptr ")
+                try state.output.appendCopy(address)
+                try state.output.appendBorrowed("\n")
+                ret try strings.concat("%v", id)
+            ..
+        else:
+        ..
         moved := try emitExpr(state, value.operand)
         onerror moved.free()
         try invalidateAutomaticDestruction(state, value.operand)
         ret move moved
     case nt.Expr.Try:
-        lowered := try emitTry(state, value.call)
+        lowered := try emitTry(state, value.call, "")
         ret move lowered
     case nt.Expr.Binary:
         ret try emitBinary(state, value.type, value.op, value.left, value.right, value.protoEquality, value.stringEquality, value.floatingPoint, value.unsignedOperation)
@@ -2314,7 +2929,15 @@ inlineOperand(state LoweringState*, args nt.NodeArray[nt.Expr*], index u64) !$st
         throw "inline LLVM operation has too few operands"
     ..
     operand := try args.get(index)
-    ret try emitExpr(state, operand)
+    operandType := try expressionType(operand)
+    match operandType as unresolved:
+    case nt.Type.IntAny:
+        throw "an inline LLVM runtime operand needs an explicit numeric type"
+    case nt.Type.FloatAny:
+        throw "an inline LLVM runtime operand needs an explicit numeric type"
+    else:
+        ret try emitExpr(state, operand)
+    ..
 ..
 
 inlineOperandType(args nt.NodeArray[nt.Expr*], index u64) !$str:
@@ -2322,7 +2945,15 @@ inlineOperandType(args nt.NodeArray[nt.Expr*], index u64) !$str:
         throw "inline LLVM operation has too few operands"
     ..
     operand := try args.get(index)
-    ret try typeName(try expressionType(operand))
+    operandType := try expressionType(operand)
+    match operandType as unresolved:
+    case nt.Type.IntAny:
+        throw "an inline LLVM runtime operand needs an explicit numeric type"
+    case nt.Type.FloatAny:
+        throw "an inline LLVM runtime operand needs an explicit numeric type"
+    else:
+        ret try typeName(operandType)
+    ..
 ..
 
 inlineStringArgument(args nt.NodeArray[nt.Expr*], index u64) !$str:
@@ -2336,6 +2967,8 @@ inlineStringArgument(args nt.NodeArray[nt.Expr*], index u64) !$str:
         case nt.Literal.String:
             ret try strings.copy(literal.value)
         case nt.Literal.Number:
+            ret try strings.copy(literal.value)
+        case nt.Literal.HexNumber:
             ret try strings.copy(literal.value)
         else:
             throw "inline LLVM token operand must be a string or number literal"
@@ -2744,6 +3377,10 @@ alignOffset(value u64, alignment u64) u64:
     ret value + alignment - remainder
 ..
 
+fieldPlacement(offset u64, layout TypeLayout) u64:
+    ret alignOffset(offset, layout.alignment)
+..
+
 layoutFields(fields dclr.DeclArray, depth u64) !TypeLayout:
     offset u64 = 0
     maximumAlignment u64 = 1
@@ -2755,7 +3392,7 @@ layoutFields(fields dclr.DeclArray, depth u64) !TypeLayout:
             if fieldLayout.alignment > maximumAlignment:
                 maximumAlignment = fieldLayout.alignment
             ..
-            offset = alignOffset(offset, fieldLayout.alignment)
+            offset = fieldPlacement(offset, fieldLayout)
             offset = offset + fieldLayout.size
         else:
             throw "non-field declaration in aggregate layout"
@@ -2768,19 +3405,11 @@ specializedStructHeader(type nt.Type*) !nt.Header*:
     match type as concreteType:
     case nt.Type.Templated:
         templateDecl := try structDeclaration(concreteType.owner)
-        templateModule := try gl.files.get(templateDecl.module.path)
-        targetSymbol := try specializationSymbol(templateDecl, concreteType.args)
-        defer targetSymbol.free()
-        for i := 0 to templateModule.specializations.count():
-            candidate := try templateModule.specializations.get(i)
-            if candidate.isFunction || candidate.template != templateDecl || candidate.concreteHeader == none:
-                continue
-            ..
-            candidateSymbol := try specializationSymbol(candidate.template, candidate.typeArgs)
-            defer candidateSymbol.free()
-            if strings.compare(candidateSymbol, targetSymbol):
-                ret candidate.concreteHeader
-            ..
+        key := try structSpecializationKey(templateDecl, concreteType.args)
+        defer key.free()
+        specialization := try findStructSpecialization(templateDecl, key)
+        if specialization != none && specialization.concreteHeader != none:
+            ret specialization.concreteHeader
         ..
         throw "checked generic structure specialization is missing"
     else:
@@ -2799,7 +3428,7 @@ layoutSpecializedHeader(header nt.Header*, depth u64) !TypeLayout:
             if fieldLayout.alignment > maximumAlignment:
                 maximumAlignment = fieldLayout.alignment
             ..
-            offset = alignOffset(offset, fieldLayout.alignment)
+            offset = fieldPlacement(offset, fieldLayout)
             offset = offset + fieldLayout.size
         else:
             throw "specialized structure contains a non-field"
@@ -2888,6 +3517,10 @@ layoutOfType(type nt.Type*, depth u64) !TypeLayout:
         ret TypeLayout(size=alignOffset(offset, alignment), alignment=alignment)
     case nt.Type.CompilerKnown:
         throw "unresolved compiler-known type reached LLVM layout"
+    case nt.Type.IntAny:
+        throw unresolvedNumericLoweringError()
+    case nt.Type.FloatAny:
+        throw unresolvedNumericLoweringError()
     case nt.Type.Named:
         if value.decl == none:
             simpleType := try typeName(type)
@@ -2935,8 +3568,8 @@ layoutOfType(type nt.Type*, depth u64) !TypeLayout:
             try cacheAggregateLayout(value.decl, layout)
             ret layout
         case dclr.DeclKind.Proto:
-            payloadSize := try protoPayloadSize(value.decl, depth + 1)
-            ret TypeLayout(size=alignOffset(32 + payloadSize, 16), alignment=16)
+            pointer := try pointerTypeLayout()
+            ret TypeLayout(size=pointer.size * 2, alignment=pointer.alignment)
         case dclr.DeclKind.Union:
             cached := try cachedAggregateLayout(value.decl)
             if cached.alignment != 0:
@@ -2984,16 +3617,12 @@ alignmentType(alignment u64) str:
 emitUnionLayout(out builder.Builder*, declaration dclr.Decl*) !void:
     payload := try unionPayloadLayout(declaration, 0)
     alignment := alignmentType(payload.alignment)
-    payloadSize := try strconv.formatUint(payload.size)
-    defer payloadSize.free()
-    symbol := try typeIdentity(declaration)
-    defer symbol.free()
     try out.appendBorrowed("%")
-    try out.appendCopy(symbol)
+    try out.appendOwned(try typeIdentity(declaration))
     try out.appendBorrowed(" = type { i32, [0 x ")
     try out.appendCopy(alignment)
     try out.appendBorrowed("], [")
-    try out.appendCopy(payloadSize)
+    try out.appendUint(payload.size)
     try out.appendBorrowed(" x i8] }\n")
 ..
 
@@ -3208,8 +3837,6 @@ emitLValuePointer(state LoweringState*, expression nt.Expr*) !$str:
             ..
         ..
         defer pointer.free()
-        indexText := try strconv.formatUint(index)
-        defer indexText.free()
         id := try strconv.formatUint(state.nextValue)
         defer id.free()
         state.nextValue = state.nextValue + 1
@@ -3220,7 +3847,7 @@ emitLValuePointer(state LoweringState*, expression nt.Expr*) !$str:
         try state.output.appendBorrowed(", ptr ")
         try state.output.appendCopy(pointer)
         try state.output.appendBorrowed(", i32 0, i32 ")
-        try state.output.appendCopy(indexText)
+        try state.output.appendUint(index)
         try state.output.appendBorrowed("\n")
         ret try strings.concat("%v", id)
     case nt.Expr.Subscript:
@@ -3275,6 +3902,10 @@ emitLValuePointer(state LoweringState*, expression nt.Expr*) !$str:
             ..
         case nt.Type.CompilerKnown:
             throw "unresolved compiler-known subscript owner reached LLVM lowering"
+        case nt.Type.IntAny:
+            throw unresolvedNumericLoweringError()
+        case nt.Type.FloatAny:
+            throw unresolvedNumericLoweringError()
         case nt.Type.Owned:
             match ownerTypeValue.ofType as ownedType:
             case nt.Type.Pointer:
@@ -3351,7 +3982,8 @@ emitCall(state LoweringState*, returnType nt.Type*, declaration dclr.Decl*, args
     ..
     symbol := try declarationLinkName(declaration)
     defer symbol.free()
-    ret try emitCallSymbol(state, returnType, symbol, args, false, try declarationNoContext(declaration))
+    signature := CallArgumentSignature(typeParams=dclr.emptyDeclArray(), declaration=declaration, functionType=none, typeArgs=nt.emptyTypeArray(), receiverOffset=0)
+    ret try emitCallSymbol(state, returnType, symbol, args, signature, false, try declarationNoContext(declaration))
 ..
 
 lowerArrayLength(state LoweringState*, array nt.Expr.Array*, args nt.NodeArray[nt.Expr*]) !$str:
@@ -3511,52 +4143,249 @@ emitArrayConstructor(state LoweringState*, array nt.Expr.Array*, args nt.NodeArr
     ret try strings.concat("%v", countFieldId)
 ..
 
-emitCallSymbol(state LoweringState*, returnType nt.Type*, symbol str, args nt.NodeArray[nt.Expr*], indirect bool, noContext bool) !$str:
-    resultType := try typeName(returnType)
-    defer resultType.free()
-    loweredArguments := try lowerCallArguments(state, args)
-    defer loweredArguments.free()
-    resultId := try strconv.formatUint(state.nextValue)
-    defer resultId.free()
-    isVoid := strings.compare(resultType, "void")
-    if not isVoid:
-        try state.output.appendBorrowed("  %v")
-        try state.output.appendCopy(resultId)
-        try state.output.appendBorrowed(" = ")
-    else:
+# Materialize an operand only when the caller needs to retain its spelling.
+ownedValueOperand(id u64) !$str:
+    buffer := [20]u8
+    digits := try strconv.formatUintInto(id, slices.fromPtr(addrof buffer[0], 20))
+    ret try strings.concat("%v", digits)
+..
+
+appendCallInstruction(state LoweringState*, resultType str, resultId u64, symbol str, loweredArguments ls.List[LoweredCallArgument]*, indirect bool, noContext bool, receiverType str, receiverValue str, outPointer bool, outPointerId str) !void:
+    if strings.compare(resultType, "void"):
         try state.output.appendBorrowed("  ")
+    else:
+        try state.output.appendBorrowed("  %v")
+        try state.output.appendUint(resultId)
+        try state.output.appendBorrowed(" = ")
     ..
     try state.output.appendBorrowed("call ")
     try state.output.appendCopy(resultType)
     try state.output.appendBorrowed(" ")
-    if not indirect:
-        try state.output.appendBorrowed("@")
-    ..
+    if not indirect: try state.output.appendBorrowed("@") ..
     try state.output.appendCopy(symbol)
     try state.output.appendBorrowed("(")
     hasArgument := false
+    if outPointer:
+        try state.output.appendBorrowed("ptr ")
+        try state.output.appendCopy(outPointerId)
+        hasArgument = true
+    ..
     if not noContext:
+        if hasArgument: try state.output.appendBorrowed(", ") ..
         try state.output.appendBorrowed("ptr ")
         try appendContextPointer(state.output, state)
         hasArgument = true
     ..
-    for i := 0 to args.count():
-        if hasArgument:
-            try state.output.appendBorrowed(", ")
-        ..
-        argumentExpr := try args.get(i)
-        try appendType(state.output, try loweredCallArgumentType(state, argumentExpr))
+    if receiverType.countBytes() > 0:
+        if hasArgument: try state.output.appendBorrowed(", ") ..
+        try state.output.appendCopy(receiverType)
         try state.output.appendBorrowed(" ")
+        try state.output.appendCopy(receiverValue)
+        hasArgument = true
+    ..
+    for i := 0 to loweredArguments.count():
+        if hasArgument: try state.output.appendBorrowed(", ") ..
         argument := try loweredArguments.get(i)
-        try state.output.appendCopy(argument)
+        try appendType(state.output, argument.type)
+        try state.output.appendBorrowed(" ")
+        try state.output.appendCopy(argument.operand)
         hasArgument = true
     ..
     try state.output.appendBorrowed(")\n")
-    if isVoid:
+..
+
+allocateCallResultSlot(state LoweringState*, payloadType str) !$str:
+    slotId := try strconv.formatUint(state.nextValue)
+    defer slotId.free()
+    state.nextValue = state.nextValue + 1
+    try appendEntryAlloca(state, "%result.out.", slotId, payloadType, "", "")
+    ret try strings.concat("%result.out.", slotId)
+..
+
+emitCallSymbolWithReceiverToDestination(state LoweringState*, returnType nt.Type*, symbol str, args nt.NodeArray[nt.Expr*], signature CallArgumentSignature, indirect bool, noContext bool, receiverType str, receiverValue str, resultDestination str, forwardResult bool) !$str:
+    outPointerResult := try usesThrowingStructOutPointer(returnType)
+    if resultDestination.countBytes() > 0 && not outPointerResult:
+        throw "aggregate return destination used with an incompatible throwing ABI"
+    ..
+    if forwardResult:
+        if try usesThrowingStructOutPointer(state.returnType) == false:
+            throw "aggregate return destination used with an incompatible throwing ABI"
+        ..
+        callPayloadType := try typeName(try throwingValueType(returnType))
+        defer callPayloadType.free()
+        destinationPayloadType := try typeName(try throwingValueType(state.returnType))
+        defer destinationPayloadType.free()
+        if strings.compare(callPayloadType, destinationPayloadType) == false:
+            throw "aggregate return destination type does not match the call result"
+        ..
+    ..
+    resultType := try typeName(returnType)
+    defer resultType.free()
+    if signature.declaration != none && signature.typeArgs.count() != 0:
+        signature.typeParams = try checker.genericParams(signature.declaration)
+    ..
+    loweredArguments := try lowerCallArguments(state, args, signature)
+    defer loweredArguments.free()
+    if outPointerResult:
+        payloadType := try throwingValueType(returnType)
+        payloadLlvmType := try typeName(payloadType)
+        defer payloadLlvmType.free()
+        if resultDestination.countBytes() > 0:
+            try state.output.appendBorrowed("  store ")
+            try state.output.appendCopy(payloadLlvmType)
+            try state.output.appendBorrowed(" zeroinitializer, ptr ")
+            try state.output.appendCopy(resultDestination)
+            try state.output.appendBorrowed("\n")
+            resultId := state.nextValue
+            try appendCallInstruction(state, "%type.error", resultId, symbol, addrof loweredArguments, indirect, noContext, receiverType, receiverValue, true, resultDestination)
+            state.nextValue = state.nextValue + 1
+            ret try ownedValueOperand(resultId)
+        ..
+        slotName := try allocateCallResultSlot(state, payloadLlvmType)
+        defer slotName.free()
+        try state.output.appendBorrowed("  store ")
+        try state.output.appendCopy(payloadLlvmType)
+        try state.output.appendBorrowed(" zeroinitializer, ptr ")
+        try state.output.appendCopy(slotName)
+        try state.output.appendBorrowed("\n")
+        resultId := state.nextValue
+        try appendCallInstruction(state, "%type.error", resultId, symbol, addrof loweredArguments, indirect, noContext, receiverType, receiverValue, true, slotName)
+        state.nextValue = state.nextValue + 1
+        errorWrapId := state.nextValue
+        state.nextValue = state.nextValue + 1
+        payloadId := state.nextValue
+        state.nextValue = state.nextValue + 1
+        aggregateId := state.nextValue
+        state.nextValue = state.nextValue + 1
+        try state.output.appendBorrowed("  %v")
+        try state.output.appendUint(errorWrapId)
+        try state.output.appendBorrowed(" = insertvalue ")
+        try state.output.appendCopy(resultType)
+        try state.output.appendBorrowed(" zeroinitializer, %type.error %v")
+        try state.output.appendUint(resultId)
+        try state.output.appendBorrowed(", 0\n  %v")
+        try state.output.appendUint(payloadId)
+        try state.output.appendBorrowed(" = load ")
+        try state.output.appendCopy(payloadLlvmType)
+        try state.output.appendBorrowed(", ptr ")
+        try state.output.appendCopy(slotName)
+        try state.output.appendBorrowed("\n  %v")
+        try state.output.appendUint(aggregateId)
+        try state.output.appendBorrowed(" = insertvalue ")
+        try state.output.appendCopy(resultType)
+        try state.output.appendBorrowed(" %v")
+        try state.output.appendUint(errorWrapId)
+        try state.output.appendBorrowed(", ")
+        try state.output.appendCopy(payloadLlvmType)
+        try state.output.appendBorrowed(" %v")
+        try state.output.appendUint(payloadId)
+        try state.output.appendBorrowed(", 1\n")
+        ret try ownedValueOperand(aggregateId)
+    ..
+    if strings.compare(resultType, "void"):
+        try appendCallInstruction(state, resultType, 0, symbol, addrof loweredArguments, indirect, noContext, receiverType, receiverValue, false, "")
         ret try strings.copy("")
     ..
+    resultId := state.nextValue
+    try appendCallInstruction(state, resultType, resultId, symbol, addrof loweredArguments, indirect, noContext, receiverType, receiverValue, false, "")
     state.nextValue = state.nextValue + 1
-    ret try strings.concat("%v", resultId)
+    ret try ownedValueOperand(resultId)
+..
+
+emitCallSymbolWithReceiver(state LoweringState*, returnType nt.Type*, symbol str, args nt.NodeArray[nt.Expr*], signature CallArgumentSignature, indirect bool, noContext bool, receiverType str, receiverValue str) !$str:
+    ret try emitCallSymbolWithReceiverToDestination(state, returnType, symbol, args, signature, indirect, noContext, receiverType, receiverValue, "", false)
+..
+
+emitCallSymbol(state LoweringState*, returnType nt.Type*, symbol str, args nt.NodeArray[nt.Expr*], signature CallArgumentSignature, indirect bool, noContext bool) !$str:
+    ret try emitCallSymbolWithReceiver(state, returnType, symbol, args, signature, indirect, noContext, "", "")
+..
+
+emitDirectCallToDestination(state LoweringState*, call nt.Expr*, destination str, forwardResult bool) !$str:
+    node := nt.loadExpressionNode(call)
+    match addrof node as value:
+    case nt.Expr.DirectCall:
+        if value.callKind != nt.CallKind.FunctionCall || value.decl == none:
+            throw "aggregate return destination requires a resolved direct function call"
+        ..
+        if value.typeArgs.count() > 0:
+            symbol := try loweredSpecializationSymbol(state, value.decl, value.typeArgs)
+            defer symbol.free()
+            signature := CallArgumentSignature(typeParams=dclr.emptyDeclArray(), declaration=value.decl, functionType=none, typeArgs=value.typeArgs, receiverOffset=0)
+            ret try emitCallSymbolWithReceiverToDestination(state, value.type, symbol, value.args, signature, false, try declarationNoContext(value.decl), "", "", destination, forwardResult)
+        ..
+        symbol := try declarationLinkName(value.decl)
+        defer symbol.free()
+        signature := CallArgumentSignature(typeParams=dclr.emptyDeclArray(), declaration=value.decl, functionType=none, typeArgs=nt.emptyTypeArray(), receiverOffset=0)
+        ret try emitCallSymbolWithReceiverToDestination(state, value.type, symbol, value.args, signature, false, try declarationNoContext(value.decl), "", "", destination, forwardResult)
+    case nt.Expr.TemplatedDirectCall:
+        if value.callKind != nt.CallKind.FunctionCall || value.decl == none:
+            throw "aggregate return destination requires a resolved templated direct function call"
+        ..
+        symbol := try loweredSpecializationSymbol(state, value.decl, value.typeArgs)
+        defer symbol.free()
+        signature := CallArgumentSignature(typeParams=dclr.emptyDeclArray(), declaration=value.decl, functionType=none, typeArgs=value.typeArgs, receiverOffset=0)
+        ret try emitCallSymbolWithReceiverToDestination(state, value.type, symbol, value.args, signature, false, try declarationNoContext(value.decl), "", "", destination, forwardResult)
+    case nt.Expr.IndirectCall:
+        if value.callKind != nt.CallKind.FunctionCall || value.target == none:
+            throw "aggregate return destination requires a resolved function target"
+        ..
+        symbol := try declarationLinkName(value.target)
+        defer symbol.free()
+        signature := CallArgumentSignature(typeParams=dclr.emptyDeclArray(), declaration=value.target, functionType=none, typeArgs=nt.emptyTypeArray(), receiverOffset=0)
+        ret try emitCallSymbolWithReceiverToDestination(state, value.type, symbol, value.args, signature, false, try declarationNoContext(value.target), "", "", destination, forwardResult)
+    case nt.Expr.TemplatedIndirectCall:
+        if value.callKind != nt.CallKind.FunctionCall || value.target == none:
+            throw "aggregate return destination requires a resolved templated function target"
+        ..
+        symbol := try loweredSpecializationSymbol(state, value.target, value.typeArgs)
+        defer symbol.free()
+        signature := CallArgumentSignature(typeParams=dclr.emptyDeclArray(), declaration=value.target, functionType=none, typeArgs=value.typeArgs, receiverOffset=0)
+        ret try emitCallSymbolWithReceiverToDestination(state, value.type, symbol, value.args, signature, false, try declarationNoContext(value.target), "", "", destination, forwardResult)
+    else:
+        throw "aggregate return destination requires a direct function call"
+    ..
+..
+
+forwardedTryCall(expression nt.Expr*) nt.Expr*:
+    if expression == none:
+        ret none
+    ..
+    node := nt.loadExpressionNode(expression)
+    match addrof node as value:
+    case nt.Expr.Try:
+        ret value.call
+    case nt.Expr.Move:
+        ret forwardedTryCall(value.operand)
+    else:
+        ret none
+    ..
+..
+
+canForwardThrowingStructReturn(state LoweringState*, expression nt.Expr*) !bool:
+    if FEATURE_FORWARD_THROWING_STRUCT_RETURN == false || expression == none || try usesThrowingStructOutPointer(state.returnType) == false:
+        ret false
+    ..
+    call := forwardedTryCall(expression)
+    if call == none:
+        ret false
+    ..
+    callType := try expressionType(call)
+    if not isThrowingType(callType):
+        ret false
+    ..
+    callNode := nt.loadExpressionNode(call)
+    match addrof callNode as callValue:
+    case nt.Expr.DirectCall:
+        ret callValue.callKind == nt.CallKind.FunctionCall
+    case nt.Expr.TemplatedDirectCall:
+        ret callValue.callKind == nt.CallKind.FunctionCall
+    case nt.Expr.IndirectCall:
+        ret callValue.callKind == nt.CallKind.FunctionCall
+    case nt.Expr.TemplatedIndirectCall:
+        ret callValue.callKind == nt.CallKind.FunctionCall
+    else:
+        ret false
+    ..
 ..
 
 emitProtoMethodCall(state LoweringState*, callOwner nt.Expr*, returnType nt.Type*, args nt.NodeArray[nt.Expr*]) !$str:
@@ -3569,7 +4398,8 @@ emitProtoMethodCall(state LoweringState*, callOwner nt.Expr*, returnType nt.Type
             if member.decl == none:
                 throw "unresolved protocol method in LLVM lowering"
             ..
-            ownerType := try expressionType(access.owner)
+            ownerType := loweredBorrowType(try expressionType(access.owner))
+            pointerTarget := loweredPointerTarget(ownerType, 0)
             prototype := try structDeclaration(ownerType)
             match prototype.kind as protoKind:
             case dclr.DeclKind.Proto:
@@ -3581,30 +4411,20 @@ emitProtoMethodCall(state LoweringState*, callOwner nt.Expr*, returnType nt.Type
                 ..
                 methodIndex := member.decl.protoMethodIndex
                 methodNoContext := member.decl.methodNoContext
-                methodCount := try strconv.formatUint(protoKind.methods.count())
+                methodCount := try strconv.formatUint(PROTO_VTABLE_PREFIX_SLOTS + protoKind.methods.count())
                 defer methodCount.free()
-                indexText := try strconv.formatUint(methodIndex)
+                indexText := try strconv.formatUint(PROTO_VTABLE_PREFIX_SLOTS + methodIndex)
                 defer indexText.free()
                 protoType := ownerType
-                match ownerType as ownerKind:
-                case nt.Type.Pointer:
-                    protoType = ownerKind.toType
-                else:
-                    protoType = ownerType
+                if pointerTarget != none:
+                    protoType = pointerTarget
                 ..
                 protoTypeName := try typeName(protoType)
                 defer protoTypeName.free()
                 protoValue str
-                protoStorage := try strings.alloc(0)
-                defer protoStorage.free()
-                hasProtoStorage bool = false
-                match ownerType as ownerKind:
-                case nt.Type.Pointer:
+                if pointerTarget != none:
                     protoAddress := try emitExpr(state, access.owner)
                     defer protoAddress.free()
-                    protoStorage.free()
-                    protoStorage = try strings.copy(protoAddress)
-                    hasProtoStorage = true
                     loadedId := try strconv.formatUint(state.nextValue)
                     defer loadedId.free()
                     state.nextValue = state.nextValue + 1
@@ -3617,11 +4437,6 @@ emitProtoMethodCall(state LoweringState*, callOwner nt.Expr*, returnType nt.Type
                     try state.output.appendBorrowed("\n")
                     protoValue = try strings.concat("%v", loadedId)
                 else:
-                    if try isAssignableExpression(access.owner):
-                        protoStorage.free()
-                        protoStorage = try emitLValuePointer(state, access.owner)
-                        hasProtoStorage = true
-                    ..
                     protoValue = try emitExpr(state, access.owner)
                 ..
                 defer protoValue.free()
@@ -3636,15 +4451,7 @@ emitProtoMethodCall(state LoweringState*, callOwner nt.Expr*, returnType nt.Type
                 state.nextValue = state.nextValue + 1
                 dataFieldId := try strconv.formatUint(state.nextValue)
                 defer dataFieldId.free()
-                inlineFlagId := try strconv.formatUint(state.nextValue + 1)
-                defer inlineFlagId.free()
-                protoSlotId := try strconv.formatUint(state.nextValue + 2)
-                defer protoSlotId.free()
-                payloadAddressId := try strconv.formatUint(state.nextValue + 3)
-                defer payloadAddressId.free()
-                implementationId := try strconv.formatUint(state.nextValue + 4)
-                defer implementationId.free()
-                state.nextValue = state.nextValue + 5
+                state.nextValue = state.nextValue + 1
                 try state.output.appendBorrowed("  %v")
                 try state.output.appendCopy(vtableId)
                 try state.output.appendBorrowed(" = extractvalue ")
@@ -3669,90 +4476,13 @@ emitProtoMethodCall(state LoweringState*, callOwner nt.Expr*, returnType nt.Type
                 try state.output.appendCopy(protoTypeName)
                 try state.output.appendBorrowed(" ")
                 try state.output.appendCopy(protoValue)
-                try state.output.appendBorrowed(", 1\n  %v")
-                try state.output.appendCopy(inlineFlagId)
-                try state.output.appendBorrowed(" = extractvalue ")
-                try state.output.appendCopy(protoTypeName)
-                try state.output.appendBorrowed(" ")
-                try state.output.appendCopy(protoValue)
-                try state.output.appendBorrowed(", 2\n")
-                protoSlotPointer := try strings.copy(protoStorage)
-                defer protoSlotPointer.free()
-                if hasProtoStorage:
-                    try appendEntryAlloca(state, "%v", protoSlotId, protoTypeName, "", "")
-                    try state.output.appendBorrowed("  store ")
-                    try state.output.appendCopy(protoTypeName)
-                    try state.output.appendBorrowed(" ")
-                    try state.output.appendCopy(protoValue)
-                    try state.output.appendBorrowed(", ptr %v")
-                    try state.output.appendCopy(protoSlotId)
-                    try state.output.appendBorrowed("\n")
-                    protoSlotPointer.free()
-                    protoSlotPointer = try strings.concat("%v", protoSlotId)
-                ..
-                try state.output.appendBorrowed("  %v")
-                try state.output.appendCopy(payloadAddressId)
-                try state.output.appendBorrowed(" = getelementptr ")
-                try state.output.appendCopy(protoTypeName)
-                try state.output.appendBorrowed(", ptr ")
-                try state.output.appendCopy(protoSlotPointer)
-                try state.output.appendBorrowed(", i32 0, i32 4\n  %v")
-                try state.output.appendCopy(implementationId)
-                try state.output.appendBorrowed(" = select i1 %v")
-                try state.output.appendCopy(inlineFlagId)
-                try state.output.appendBorrowed(", ptr %v")
-                try state.output.appendCopy(payloadAddressId)
-                try state.output.appendBorrowed(", ptr %v")
-                try state.output.appendCopy(dataFieldId)
-                try state.output.appendBorrowed("\n")
-                loweredArguments := try lowerCallArguments(state, args)
-                defer loweredArguments.free()
-                resultType := try typeName(returnType)
-                defer resultType.free()
-                isVoid := strings.compare(resultType, "void")
-                resultId := try strconv.formatUint(state.nextValue)
-                defer resultId.free()
-                if not isVoid:
-                    try state.output.appendBorrowed("  %v")
-                    try state.output.appendCopy(resultId)
-                    try state.output.appendBorrowed(" = ")
-                else:
-                    try state.output.appendBorrowed("  ")
-                ..
-                try state.output.appendBorrowed("call ")
-                try state.output.appendCopy(resultType)
-                try state.output.appendBorrowed(" %v")
-                try state.output.appendCopy(functionId)
-                try state.output.appendBorrowed("(")
-                hasArgument := false
-                if not methodNoContext:
-                    try state.output.appendBorrowed("ptr ")
-                    try appendContextPointer(state.output, state)
-                    hasArgument = true
-                ..
-                if hasArgument:
-                    try state.output.appendBorrowed(", ")
-                ..
-                try state.output.appendBorrowed("ptr %v")
-                try state.output.appendCopy(implementationId)
-                hasArgument = true
-                for i := 0 to args.count():
-                    argumentExpr := try args.get(i)
-                    argumentValue := try loweredArguments.get(i)
-                    if hasArgument:
-                        try state.output.appendBorrowed(", ")
-                    ..
-                    try appendType(state.output, try loweredCallArgumentType(state, argumentExpr))
-                    try state.output.appendBorrowed(" ")
-                    try state.output.appendCopy(argumentValue)
-                    hasArgument = true
-                ..
-                try state.output.appendBorrowed(")\n")
-                if isVoid:
-                    ret try strings.copy("")
-                ..
-                state.nextValue = state.nextValue + 1
-                ret try strings.concat("%v", resultId)
+                try state.output.appendBorrowed(", 1\n")
+                functionValue := try strings.concat("%v", functionId)
+                defer functionValue.free()
+                implementationValue := try strings.concat("%v", dataFieldId)
+                defer implementationValue.free()
+                signature := CallArgumentSignature(typeParams=dclr.emptyDeclArray(), declaration=member.decl, functionType=none, typeArgs=nt.emptyTypeArray(), receiverOffset=1)
+                ret try emitCallSymbolWithReceiver(state, returnType, functionValue, args, signature, true, methodNoContext, "ptr", implementationValue)
             else:
                 throw "member call owner is not a protocol value"
             ..
@@ -3830,12 +4560,10 @@ emitStaticMethodCall(state LoweringState*, callOwner nt.Expr*, returnType nt.Typ
                 receiverOwnerType = try throwingValueType(actualOwnerType)
             ..
             concreteReceiverType := try loweredConcreteType(state, receiverOwnerType)
+            ownerIsPointer := loweredPointerTarget(concreteReceiverType, 0) != none
             match receiverType as formalReceiverKind:
             case nt.Type.Pointer:
-                match concreteReceiverType as actualReceiverKind:
-                case nt.Type.Pointer:
-                    concreteReceiverType = concreteReceiverType
-                else:
+                if not ownerIsPointer:
                     concreteReceiverType = try storeLoweredType(nt.Type.Pointer(toType=concreteReceiverType))
                 ..
             else:
@@ -3847,10 +4575,9 @@ emitStaticMethodCall(state LoweringState*, callOwner nt.Expr*, returnType nt.Typ
             receiverValue str
             match receiverType as receiverTypeKind:
             case nt.Type.Pointer:
-                match receiverOwnerType as ownerTypeKind:
-                case nt.Type.Pointer:
+                if ownerIsPointer:
                     if ownerNeedsTry:
-                        receiverValue = try emitTry(state, access.owner)
+                        receiverValue = try emitTry(state, access.owner, "")
                     else:
                         receiverValue = try emitExpr(state, access.owner)
                     ..
@@ -3864,7 +4591,7 @@ emitStaticMethodCall(state LoweringState*, callOwner nt.Expr*, returnType nt.Typ
                     else:
                         receiverContents str
                         if ownerNeedsTry:
-                            receiverContents = try emitTry(state, access.owner)
+                            receiverContents = try emitTry(state, access.owner, "")
                         else:
                             receiverContents = try emitExpr(state, access.owner)
                         ..
@@ -3904,52 +4631,11 @@ emitStaticMethodCall(state LoweringState*, callOwner nt.Expr*, returnType nt.Typ
                 throw "static method declaration is not a function"
             ..
             defer symbol.free()
-            loweredArguments := try lowerCallArguments(state, args)
-            defer loweredArguments.free()
-            resultType := try typeName(returnType)
-            defer resultType.free()
-            resultId := try strconv.formatUint(state.nextValue)
-            defer resultId.free()
-            isVoid := strings.compare(resultType, "void")
-            if not isVoid:
-                try state.output.appendBorrowed("  %v")
-                try state.output.appendCopy(resultId)
-                try state.output.appendBorrowed(" = ")
-            else:
-                try state.output.appendBorrowed("  ")
-            ..
-            try state.output.appendBorrowed("call ")
-            try state.output.appendCopy(resultType)
-            try state.output.appendBorrowed(" @")
-            try state.output.appendCopy(symbol)
-            try state.output.appendBorrowed("(")
+            receiverLlvmType := try typeName(concreteReceiverType)
+            defer receiverLlvmType.free()
             noContext := try declarationNoContext(declaration)
-            hasArgument := false
-            if not noContext:
-                try state.output.appendBorrowed("ptr ")
-                try appendContextPointer(state.output, state)
-                hasArgument = true
-            ..
-            if hasArgument:
-                try state.output.appendBorrowed(", ")
-            ..
-            try appendType(state.output, concreteReceiverType)
-            try state.output.appendBorrowed(" ")
-            try state.output.appendCopy(receiverValue)
-            for i := 0 to args.count():
-                argumentExpr := try args.get(i)
-                try state.output.appendBorrowed(", ")
-                try appendType(state.output, try loweredCallArgumentType(state, argumentExpr))
-                try state.output.appendBorrowed(" ")
-                loweredArgument := try loweredArguments.get(i)
-                try state.output.appendCopy(loweredArgument)
-            ..
-            try state.output.appendBorrowed(")\n")
-            if isVoid:
-                ret try strings.copy("")
-            ..
-            state.nextValue = state.nextValue + 1
-            ret try strings.concat("%v", resultId)
+            signature := CallArgumentSignature(typeParams=dclr.emptyDeclArray(), declaration=declaration, functionType=none, typeArgs=typeArgs, receiverOffset=1)
+            ret try emitCallSymbolWithReceiver(state, returnType, symbol, args, signature, false, noContext, receiverLlvmType, receiverValue)
         else:
             throw "static method call member is not a resolved name"
         ..
@@ -3996,62 +4682,82 @@ emitProtoImplementation(state LoweringState*, callExpression nt.Expr*, resultTyp
         ..
         sourceTypeName := try loweredTypeName(state, aggregateType)
         defer sourceTypeName.free()
-        protoStoragePointer str
-        match sourceType as storageKind:
-        case nt.Type.Pointer:
-            protoStoragePointer = try strings.copy(sourceValue)
-        else:
-            storageId := try strconv.formatUint(state.nextValue)
-            defer storageId.free()
-            state.nextValue = state.nextValue + 1
-            try appendEntryAlloca(state, "%v", storageId, sourceTypeName, "", "")
-            try state.output.appendBorrowed("  store ")
-            try state.output.appendCopy(sourceTypeName)
-            try state.output.appendBorrowed(" ")
-            try state.output.appendCopy(aggregateValue)
-            try state.output.appendBorrowed(", ptr %v")
-            try state.output.appendCopy(storageId)
-            try state.output.appendBorrowed("\n")
-            protoStoragePointer = try strings.concat("%v", storageId)
-        ..
-        defer protoStoragePointer.free()
-        dataFieldId := try strconv.formatUint(state.nextValue)
-        defer dataFieldId.free()
-        inlineFlagId := try strconv.formatUint(state.nextValue + 1)
-        defer inlineFlagId.free()
-        payloadAddressId := try strconv.formatUint(state.nextValue + 3)
-        defer payloadAddressId.free()
-        pointerId := try strconv.formatUint(state.nextValue + 4)
-        defer pointerId.free()
-        state.nextValue = state.nextValue + 5
-        try state.output.appendBorrowed("  %v")
-        try state.output.appendCopy(dataFieldId)
-        try state.output.appendBorrowed(" = extractvalue ")
-        try state.output.appendCopy(sourceTypeName)
-        try state.output.appendBorrowed(" ")
-        try state.output.appendCopy(aggregateValue)
-        try state.output.appendBorrowed(", 1\n  %v")
-        try state.output.appendCopy(inlineFlagId)
-        try state.output.appendBorrowed(" = extractvalue ")
-        try state.output.appendCopy(sourceTypeName)
-        try state.output.appendBorrowed(" ")
-        try state.output.appendCopy(aggregateValue)
-        try state.output.appendBorrowed(", 2\n  %v")
-        try state.output.appendCopy(payloadAddressId)
-        try state.output.appendBorrowed(" = getelementptr ")
-        try state.output.appendCopy(sourceTypeName)
-        try state.output.appendBorrowed(", ptr ")
-        try state.output.appendCopy(protoStoragePointer)
-        try state.output.appendBorrowed(", i32 0, i32 4\n  %v")
-        try state.output.appendCopy(pointerId)
-        try state.output.appendBorrowed(" = select i1 %v")
-        try state.output.appendCopy(inlineFlagId)
-        try state.output.appendBorrowed(", ptr %v")
-        try state.output.appendCopy(payloadAddressId)
-        try state.output.appendBorrowed(", ptr %v")
-        try state.output.appendCopy(dataFieldId)
-        try state.output.appendBorrowed("\n")
         innerResult := try throwingValueType(resultType)
+        implementationDecl := try structDeclaration(innerResult)
+        prototypeDecl := try structDeclaration(aggregateType)
+        expectedVTable := try protoVTableSymbol(implementationDecl, prototypeDecl)
+        defer expectedVTable.free()
+        expectedOwnedVTable := try ownedProtoVTableSymbol(implementationDecl, prototypeDecl)
+        defer expectedOwnedVTable.free()
+        resultAggregateType := try typeName(resultType)
+        defer resultAggregateType.free()
+
+        checkBlock := try strings.copy(state.currentBlock)
+        defer checkBlock.free()
+        blockId := try strconv.formatUint(state.nextBlock)
+        defer blockId.free()
+        state.nextBlock = state.nextBlock + 1
+        successLabel := try strings.concat("proto_impl_success_", blockId)
+        defer successLabel.free()
+        endLabel := try strings.concat("proto_impl_end_", blockId)
+        defer endLabel.free()
+        vtableId := state.nextValue
+        borrowedMatch := vtableId + 1
+        ownedMatch := vtableId + 2
+        matchesId := vtableId + 3
+        failureId := matchesId + 1
+        state.nextValue = failureId + 1
+        try state.output.appendBorrowed("  %v")
+        try state.output.appendUint(vtableId)
+        try state.output.appendBorrowed(" = extractvalue ")
+        try state.output.appendCopy(sourceTypeName)
+        try state.output.appendBorrowed(" ")
+        try state.output.appendCopy(aggregateValue)
+        try state.output.appendBorrowed(", 0\n  %v")
+        try state.output.appendUint(borrowedMatch)
+        try state.output.appendBorrowed(" = icmp eq ptr %v")
+        try state.output.appendUint(vtableId)
+        try state.output.appendBorrowed(", @")
+        try state.output.appendCopy(expectedVTable)
+        try state.output.appendBorrowed("\n  %v")
+        try state.output.appendUint(ownedMatch)
+        try state.output.appendBorrowed(" = icmp eq ptr %v")
+        try state.output.appendUint(vtableId)
+        try state.output.appendBorrowed(", @")
+        try state.output.appendCopy(expectedOwnedVTable)
+        try state.output.appendBorrowed("\n  %v")
+        try state.output.appendUint(matchesId)
+        try state.output.appendBorrowed(" = or i1 %v")
+        try state.output.appendUint(borrowedMatch)
+        try state.output.appendBorrowed(", %v")
+        try state.output.appendUint(ownedMatch)
+        try state.output.appendBorrowed("\n  %v")
+        try state.output.appendUint(failureId)
+        try state.output.appendBorrowed(" = insertvalue ")
+        try state.output.appendCopy(resultAggregateType)
+        try state.output.appendBorrowed(" zeroinitializer, %type.error { ptr null, i32 ")
+        try state.output.appendUint(errs.ERR_INVALID_TYPE)
+        try state.output.appendBorrowed(", i16 0, i16 0 }, 0\n  br i1 %v")
+        try state.output.appendUint(matchesId)
+        try state.output.appendBorrowed(", label %")
+        try state.output.appendCopy(successLabel)
+        try state.output.appendBorrowed(", label %")
+        try state.output.appendCopy(endLabel)
+        try state.output.appendBorrowed("\n")
+        try state.output.appendCopy(successLabel)
+        try state.output.appendBorrowed(":\n")
+        try setCurrentBlock(state, successLabel)
+
+        pointerId := try strconv.formatUint(state.nextValue)
+        defer pointerId.free()
+        state.nextValue = state.nextValue + 1
+        try state.output.appendBorrowed("  %v")
+        try state.output.appendCopy(pointerId)
+        try state.output.appendBorrowed(" = extractvalue ")
+        try state.output.appendCopy(sourceTypeName)
+        try state.output.appendBorrowed(" ")
+        try state.output.appendCopy(aggregateValue)
+        try state.output.appendBorrowed(", 1\n")
         innerTypeName := try loweredTypeName(state, innerResult)
         defer innerTypeName.free()
         payload str
@@ -4072,11 +4778,11 @@ emitProtoImplementation(state LoweringState*, callExpression nt.Expr*, resultTyp
             payload = try strings.concat("%v", loadedId)
         ..
         defer payload.free()
-        resultAggregateType := try typeName(resultType)
-        defer resultAggregateType.free()
         aggregateId := try strconv.formatUint(state.nextValue)
         defer aggregateId.free()
-        state.nextValue = state.nextValue + 1
+        resultId := try strconv.formatUint(state.nextValue + 1)
+        defer resultId.free()
+        state.nextValue = state.nextValue + 2
         try state.output.appendBorrowed("  %v")
         try state.output.appendCopy(aggregateId)
         try state.output.appendBorrowed(" = insertvalue ")
@@ -4085,8 +4791,25 @@ emitProtoImplementation(state LoweringState*, callExpression nt.Expr*, resultTyp
         try state.output.appendCopy(innerTypeName)
         try state.output.appendBorrowed(" ")
         try state.output.appendCopy(payload)
-        try state.output.appendBorrowed(", 1\n")
-        ret try strings.concat("%v", aggregateId)
+        try state.output.appendBorrowed(", 1\n  br label %")
+        try state.output.appendCopy(endLabel)
+        try state.output.appendBorrowed("\n")
+        try state.output.appendCopy(endLabel)
+        try state.output.appendBorrowed(":\n  %v")
+        try state.output.appendCopy(resultId)
+        try state.output.appendBorrowed(" = phi ")
+        try state.output.appendCopy(resultAggregateType)
+        try state.output.appendBorrowed(" [ %v")
+        try state.output.appendUint(failureId)
+        try state.output.appendBorrowed(", %")
+        try state.output.appendCopy(checkBlock)
+        try state.output.appendBorrowed(" ], [ %v")
+        try state.output.appendCopy(aggregateId)
+        try state.output.appendBorrowed(", %")
+        try state.output.appendCopy(successLabel)
+        try state.output.appendBorrowed(" ]\n")
+        try setCurrentBlock(state, endLabel)
+        ret try strings.concat("%v", resultId)
     else:
         throw "prototype implementation operation requires member access"
     ..
@@ -4120,20 +4843,22 @@ isAddressableExpression(expression nt.Expr*) !bool:
     ..
 ..
 
-emitProtoView(state LoweringState*, callExpression nt.Expr*, viewType nt.Type*, copyValue bool) !$str:
+emitProtoView(state LoweringState*, callExpression nt.Expr*, viewType nt.Type*, boxed bool) !$str:
     callNode := nt.loadExpressionNode(callExpression)
     match addrof callNode as call:
     case nt.Expr.MemberAccess:
-        viewTypeName := try typeName(viewType)
+        descriptorType := viewType
+        if boxed:
+            descriptorType = try throwingValueType(viewType)
+        ..
+        viewTypeName := try typeName(descriptorType)
         defer viewTypeName.free()
         # Pointer receivers already evaluate to the implementation address and
         # must not be replaced with the address of a local slot.
-        receiverType := try expressionType(call.owner)
+        receiverType := loweredBorrowType(try expressionType(call.owner))
+        receiverPointer := loweredPointerTarget(receiverType, 0)
         implementation str
-        inlineCopy bool = copyValue
-        match receiverType as receiverKind:
-        case nt.Type.Pointer:
-            inlineCopy = false
+        if receiverPointer != none:
             implementation = try emitExpr(state, call.owner)
         else:
             if try isAddressableExpression(call.owner):
@@ -4147,6 +4872,11 @@ emitProtoView(state LoweringState*, callExpression nt.Expr*, viewType nt.Type*, 
                 defer storageId.free()
                 state.nextValue = state.nextValue + 1
                 try appendEntryAlloca(state, "%v", storageId, receiverTypeName, "", "")
+                try state.entryInitializers.appendBorrowed("  store ")
+                try state.entryInitializers.appendCopy(receiverTypeName)
+                try state.entryInitializers.appendBorrowed(" zeroinitializer, ptr %v")
+                try state.entryInitializers.appendCopy(storageId)
+                try state.entryInitializers.appendBorrowed("\n")
                 try state.output.appendBorrowed("\n  store ")
                 try state.output.appendCopy(receiverTypeName)
                 try state.output.appendBorrowed(" ")
@@ -4166,81 +4896,11 @@ emitProtoView(state LoweringState*, callExpression nt.Expr*, viewType nt.Type*, 
         state.nextValue = state.nextValue + 1
         implementationType := try expressionType(call.owner)
         implementationDecl := try structDeclaration(implementationType)
-        prototypeDecl := try structDeclaration(viewType)
+        prototypeDecl := try structDeclaration(descriptorType)
         vtable := try protoVTableSymbol(implementationDecl, prototypeDecl)
         defer vtable.free()
-        if inlineCopy:
-            implementationTypeName := try loweredTypeName(state, receiverType)
-            defer implementationTypeName.free()
-            payloadLayout := try protoPayloadSize(prototypeDecl, 0)
-            payloadSize := try strconv.formatUint(payloadLayout)
-            defer payloadSize.free()
-            viewSlotId := try strconv.formatUint(state.nextValue)
-            defer viewSlotId.free()
-            field0PtrId := try strconv.formatUint(state.nextValue + 1)
-            defer field0PtrId.free()
-            flagPtrId := try strconv.formatUint(state.nextValue + 2)
-            defer flagPtrId.free()
-            payloadPtrId := try strconv.formatUint(state.nextValue + 3)
-            defer payloadPtrId.free()
-            valueId := try strconv.formatUint(state.nextValue + 4)
-            defer valueId.free()
-            viewValueId := try strconv.formatUint(state.nextValue + 5)
-            defer viewValueId.free()
-            state.nextValue = state.nextValue + 6
-            try appendEntryAlloca(state, "%v", viewSlotId, viewTypeName, "", "")
-            try state.output.appendBorrowed("  store ")
-            try state.output.appendCopy(viewTypeName)
-            try state.output.appendBorrowed(" zeroinitializer, ptr %v")
-            try state.output.appendCopy(viewSlotId)
-            try state.output.appendBorrowed("\n  %v")
-            try state.output.appendCopy(field0PtrId)
-            try state.output.appendBorrowed(" = getelementptr ")
-            try state.output.appendCopy(viewTypeName)
-            try state.output.appendBorrowed(", ptr %v")
-            try state.output.appendCopy(viewSlotId)
-            try state.output.appendBorrowed(", i32 0, i32 0\n  store ptr @")
-            try state.output.appendCopy(vtable)
-            try state.output.appendBorrowed(", ptr %v")
-            try state.output.appendCopy(field0PtrId)
-            try state.output.appendBorrowed("\n  %v")
-            try state.output.appendCopy(flagPtrId)
-            try state.output.appendBorrowed(" = getelementptr ")
-            try state.output.appendCopy(viewTypeName)
-            try state.output.appendBorrowed(", ptr %v")
-            try state.output.appendCopy(viewSlotId)
-            try state.output.appendBorrowed(", i32 0, i32 2\n  store i1 true, ptr %v")
-            try state.output.appendCopy(flagPtrId)
-            try state.output.appendBorrowed("\n  %v")
-            try state.output.appendCopy(payloadPtrId)
-            try state.output.appendBorrowed(" = getelementptr ")
-            try state.output.appendCopy(viewTypeName)
-            try state.output.appendBorrowed(", ptr %v")
-            try state.output.appendCopy(viewSlotId)
-            try state.output.appendBorrowed(", i32 0, i32 4\n  store [")
-            try state.output.appendCopy(payloadSize)
-            try state.output.appendBorrowed(" x i8] zeroinitializer, ptr %v")
-            try state.output.appendCopy(payloadPtrId)
-            try state.output.appendBorrowed("\n  %v")
-            try state.output.appendCopy(valueId)
-            try state.output.appendBorrowed(" = load ")
-            try state.output.appendCopy(implementationTypeName)
-            try state.output.appendBorrowed(", ptr ")
-            try state.output.appendCopy(implementation)
-            try state.output.appendBorrowed("\n  store ")
-            try state.output.appendCopy(implementationTypeName)
-            try state.output.appendBorrowed(" %v")
-            try state.output.appendCopy(valueId)
-            try state.output.appendBorrowed(", ptr %v")
-            try state.output.appendCopy(payloadPtrId)
-            try state.output.appendBorrowed("\n  %v")
-            try state.output.appendCopy(viewValueId)
-            try state.output.appendBorrowed(" = load ")
-            try state.output.appendCopy(viewTypeName)
-            try state.output.appendBorrowed(", ptr %v")
-            try state.output.appendCopy(viewSlotId)
-            try state.output.appendBorrowed("\n")
-            ret try strings.concat("%v", viewValueId)
+        if boxed:
+            ret try emitBoxedProtoView(state, call.owner, receiverType, viewType, implementation, implementationDecl, prototypeDecl)
         ..
         try state.output.appendBorrowed("  %v")
         try state.output.appendCopy(vtableId)
@@ -4261,6 +4921,175 @@ emitProtoView(state LoweringState*, callExpression nt.Expr*, viewType nt.Type*, 
     else:
         throw "prototype view operation has no implementation receiver"
     ..
+..
+
+coreRuntimeFunction(name str) !dclr.Decl*:
+    corePath := try path.join([]str(gl.stdLibRoot, "core.mg"))
+    defer corePath.free()
+    coreModule := try dclr.getModuleFromPath(corePath)
+    ret try coreModule.getDeclFromName(name)
+..
+
+emitBoxedProtoView(state LoweringState*, source nt.Expr*, sourceType nt.Type*, resultType nt.Type*, implementation str, implementationDecl dclr.Decl*, prototypeDecl dclr.Decl*) !$str:
+    allocator := try coreRuntimeFunction("allocPrototypeBox")
+    allocationSymbol := try declarationLinkName(allocator)
+    defer allocationSymbol.free()
+    sourceLayout := try layoutOfType(sourceType, 0)
+    sourceName := try loweredTypeName(state, sourceType)
+    defer sourceName.free()
+    resultName := try loweredTypeName(state, resultType)
+    defer resultName.free()
+    descriptorName := try loweredTypeName(state, try throwingValueType(resultType))
+    defer descriptorName.free()
+    vtable := try ownedProtoVTableSymbol(implementationDecl, prototypeDecl)
+    defer vtable.free()
+
+    allocation := state.nextValue
+    errorValue := allocation + 1
+    errorCode := allocation + 2
+    succeeded := allocation + 3
+    failedResult := allocation + 4
+    payload := allocation + 5
+    loaded := allocation + 6
+    descriptor := allocation + 7
+    finalDescriptor := allocation + 8
+    boxedResult := allocation + 9
+    result := allocation + 10
+    state.nextValue = result + 1
+    label := try strconv.formatUint(state.nextBlock)
+    defer label.free()
+    state.nextBlock = state.nextBlock + 1
+    successBlock := try strings.concat("proto_box_success_", label)
+    defer successBlock.free()
+    endBlock := try strings.concat("proto_box_end_", label)
+    defer endBlock.free()
+    allocationBlock := try strings.copy(state.currentBlock)
+    defer allocationBlock.free()
+
+    failureBlock := try strings.concat("proto_box_failure_", label)
+    defer failureBlock.free()
+    sourceOwnershipType := try expressionType(source)
+    dropTemporary := hasAutomaticDestructor(sourceOwnershipType) && not (try isAddressableExpression(source))
+
+    out := state.output
+    try out.appendBorrowed("  %v")
+    try out.appendUint(allocation)
+    try out.appendBorrowed(" = call { %type.error, ptr } @")
+    try out.appendCopy(allocationSymbol)
+    try out.appendBorrowed("(ptr ")
+    try appendContextPointer(out, state)
+    try out.appendBorrowed(", i64 ")
+    try out.appendUint(sourceLayout.size)
+    try out.appendBorrowed(", i64 ")
+    try out.appendUint(sourceLayout.alignment)
+    try out.appendBorrowed(")\n  %v")
+    try out.appendUint(errorValue)
+    try out.appendBorrowed(" = extractvalue { %type.error, ptr } %v")
+    try out.appendUint(allocation)
+    try out.appendBorrowed(", 0\n  %v")
+    try out.appendUint(errorCode)
+    try out.appendBorrowed(" = extractvalue %type.error %v")
+    try out.appendUint(errorValue)
+    try out.appendBorrowed(", 1\n  %v")
+    try out.appendUint(succeeded)
+    try out.appendBorrowed(" = icmp eq i32 %v")
+    try out.appendUint(errorCode)
+    try out.appendBorrowed(", 0\n  %v")
+    try out.appendUint(failedResult)
+    try out.appendBorrowed(" = insertvalue ")
+    try out.appendCopy(resultName)
+    try out.appendBorrowed(" zeroinitializer, %type.error %v")
+    try out.appendUint(errorValue)
+    try out.appendBorrowed(", 0\n  br i1 %v")
+    try out.appendUint(succeeded)
+    try out.appendBorrowed(", label %")
+    try out.appendCopy(successBlock)
+    try out.appendBorrowed(", label %")
+    if dropTemporary:
+        try out.appendCopy(failureBlock)
+    else:
+        try out.appendCopy(endBlock)
+    ..
+    try out.appendBorrowed("\n")
+    if dropTemporary:
+        try out.appendCopy(failureBlock)
+        try out.appendBorrowed(":\n")
+        try setCurrentBlock(state, failureBlock)
+        try emitDestructorAt(state, sourceOwnershipType, implementation)
+        try out.appendBorrowed("  br label %")
+        try out.appendCopy(endBlock)
+        try out.appendBorrowed("\n")
+    ..
+    try out.appendCopy(successBlock)
+    try out.appendBorrowed(":\n")
+    try setCurrentBlock(state, successBlock)
+
+    try out.appendBorrowed("  %v")
+    try out.appendUint(payload)
+    try out.appendBorrowed(" = extractvalue { %type.error, ptr } %v")
+    try out.appendUint(allocation)
+    try out.appendBorrowed(", 1\n  %v")
+    try out.appendUint(loaded)
+    try out.appendBorrowed(" = load ")
+    try out.appendCopy(sourceName)
+    try out.appendBorrowed(", ptr ")
+    try out.appendCopy(implementation)
+    try out.appendBorrowed("\n  store ")
+    try out.appendCopy(sourceName)
+    try out.appendBorrowed(" %v")
+    try out.appendUint(loaded)
+    try out.appendBorrowed(", ptr %v")
+    try out.appendUint(payload)
+    try out.appendBorrowed("\n")
+    try invalidateAutomaticDestruction(state, source)
+
+    try out.appendBorrowed("  %v")
+    try out.appendUint(descriptor)
+    try out.appendBorrowed(" = insertvalue ")
+    try out.appendCopy(descriptorName)
+    try out.appendBorrowed(" zeroinitializer, ptr @")
+    try out.appendCopy(vtable)
+    try out.appendBorrowed(", 0\n  %v")
+    try out.appendUint(finalDescriptor)
+    try out.appendBorrowed(" = insertvalue ")
+    try out.appendCopy(descriptorName)
+    try out.appendBorrowed(" %v")
+    try out.appendUint(descriptor)
+    try out.appendBorrowed(", ptr %v")
+    try out.appendUint(payload)
+    try out.appendBorrowed(", 1\n  %v")
+    try out.appendUint(boxedResult)
+    try out.appendBorrowed(" = insertvalue ")
+    try out.appendCopy(resultName)
+    try out.appendBorrowed(" zeroinitializer, ")
+    try out.appendCopy(descriptorName)
+    try out.appendBorrowed(" %v")
+    try out.appendUint(finalDescriptor)
+    try out.appendBorrowed(", 1\n  br label %")
+    try out.appendCopy(endBlock)
+    try out.appendBorrowed("\n")
+    try out.appendCopy(endBlock)
+    try out.appendBorrowed(":\n  %v")
+    try out.appendUint(result)
+    try out.appendBorrowed(" = phi ")
+    try out.appendCopy(resultName)
+    try out.appendBorrowed(" [ %v")
+    try out.appendUint(failedResult)
+    try out.appendBorrowed(", %")
+    if dropTemporary:
+        try out.appendCopy(failureBlock)
+    else:
+        try out.appendCopy(allocationBlock)
+    ..
+    try out.appendBorrowed(" ], [ %v")
+    try out.appendUint(boxedResult)
+    try out.appendBorrowed(", %")
+    try out.appendCopy(successBlock)
+    try out.appendBorrowed(" ]\n")
+    try setCurrentBlock(state, endBlock)
+    resultText := try strconv.formatUint(result)
+    defer resultText.free()
+    ret try strings.concat("%v", resultText)
 ..
 
 constructorFieldType(ownerType nt.Type*, index u64, declaredType nt.Type*) !nt.Type*:
@@ -4333,30 +5162,25 @@ emitStructConstructor(state LoweringState*, resultType nt.Type*, declaration dcl
         valueType := try loweredTypeName(state, valueTypeNode)
         defer valueType.free()
         currentAggregateId := state.nextValue
-        id := try strconv.formatUint(state.nextValue)
-        defer id.free()
+        id := state.nextValue
         state.nextValue = state.nextValue + 1
         try state.output.appendBorrowed("  %v")
-        try state.output.appendCopy(id)
+        try state.output.appendUint(id)
         try state.output.appendBorrowed(" = insertvalue ")
         try state.output.appendCopy(loweredType)
         try state.output.appendBorrowed(" ")
         if not hasAggregate:
             try state.output.appendBorrowed("zeroinitializer")
         else:
-            priorId := try strconv.formatUint(lastAggregateId)
-            defer priorId.free()
             try state.output.appendBorrowed("%v")
-            try state.output.appendCopy(priorId)
+            try state.output.appendUint(lastAggregateId)
         ..
-        indexText := try strconv.formatUint(fieldIndexValue)
-        defer indexText.free()
         try state.output.appendBorrowed(", ")
         try state.output.appendCopy(valueType)
         try state.output.appendBorrowed(" ")
         try state.output.appendCopy(insertionValue)
         try state.output.appendBorrowed(", ")
-        try state.output.appendCopy(indexText)
+        try state.output.appendUint(fieldIndexValue)
         try state.output.appendBorrowed("\n")
         lastAggregateId = currentAggregateId
         hasAggregate = true
@@ -4401,30 +5225,25 @@ emitUnionVariantConstructor(state LoweringState*, resultType nt.Type*, declarati
             valueType := try typeName(try expressionType(argumentValue))
             defer valueType.free()
             currentAggregateId := state.nextValue
-            id := try strconv.formatUint(state.nextValue)
-            defer id.free()
+            id := state.nextValue
             state.nextValue = state.nextValue + 1
             try state.output.appendBorrowed("  %v")
-            try state.output.appendCopy(id)
+            try state.output.appendUint(id)
             try state.output.appendBorrowed(" = insertvalue ")
             try state.output.appendCopy(variantType)
             try state.output.appendBorrowed(" ")
             if not hasAggregate:
                 try state.output.appendBorrowed("zeroinitializer")
             else:
-                priorId := try strconv.formatUint(lastAggregateId)
-                defer priorId.free()
                 try state.output.appendBorrowed("%v")
-                try state.output.appendCopy(priorId)
+                try state.output.appendUint(lastAggregateId)
             ..
-            indexText := try strconv.formatUint(fieldIndexValue)
-            defer indexText.free()
             try state.output.appendBorrowed(", ")
             try state.output.appendCopy(valueType)
             try state.output.appendBorrowed(" ")
             try state.output.appendCopy(value)
             try state.output.appendBorrowed(", ")
-            try state.output.appendCopy(indexText)
+            try state.output.appendUint(fieldIndexValue)
             try state.output.appendBorrowed("\n")
             lastAggregateId = currentAggregateId
             hasAggregate = true
@@ -4444,8 +5263,6 @@ emitUnionVariantConstructor(state LoweringState*, resultType nt.Type*, declarati
     resultId := try strconv.formatUint(state.nextValue)
     defer resultId.free()
     state.nextValue = state.nextValue + 1
-    tag := try strconv.formatUint(info.tag)
-    defer tag.free()
     try appendEntryAlloca(state, "%v", storageId, unionType, "", "")
     try state.output.appendBorrowed("  %v")
     try state.output.appendCopy(tagPointerId)
@@ -4454,7 +5271,7 @@ emitUnionVariantConstructor(state LoweringState*, resultType nt.Type*, declarati
     try state.output.appendBorrowed(", ptr %v")
     try state.output.appendCopy(storageId)
     try state.output.appendBorrowed(", i32 0, i32 0\n  store i32 ")
-    try state.output.appendCopy(tag)
+    try state.output.appendUint(info.tag)
     try state.output.appendBorrowed(", ptr %v")
     try state.output.appendCopy(tagPointerId)
     try state.output.appendBorrowed("\n  %v")
@@ -4469,10 +5286,8 @@ emitUnionVariantConstructor(state LoweringState*, resultType nt.Type*, declarati
     if args.count() == 0:
         try state.output.appendBorrowed("zeroinitializer")
     else:
-        aggregateId := try strconv.formatUint(lastAggregateId)
-        defer aggregateId.free()
         try state.output.appendBorrowed("%v")
-        try state.output.appendCopy(aggregateId)
+        try state.output.appendUint(lastAggregateId)
     ..
     try state.output.appendBorrowed(", ptr %v")
     try state.output.appendCopy(payloadPointerId)
@@ -4486,58 +5301,77 @@ emitUnionVariantConstructor(state LoweringState*, resultType nt.Type*, declarati
     ret try strings.concat("%v", resultId)
 ..
 
-emitTry(state LoweringState*, call nt.Expr*) !$str:
-    callType := try expressionType(call)
-    if not isThrowingType(callType):
-        throw "try expression does not wrap a throwing call"
+canTryDirectOutPointerCall(call nt.Expr*) bool:
+    node := nt.loadExpressionNode(call)
+    match addrof node as value:
+    case nt.Expr.DirectCall:
+        ret value.callKind == nt.CallKind.FunctionCall && value.decl != none && not value.decl.defaultDestructor
+    case nt.Expr.TemplatedDirectCall:
+        ret value.callKind == nt.CallKind.FunctionCall && value.decl != none && not value.decl.defaultDestructor
+    case nt.Expr.IndirectCall:
+        ret value.callKind == nt.CallKind.FunctionCall && value.target != none && not value.target.defaultDestructor
+    case nt.Expr.TemplatedIndirectCall:
+        ret value.callKind == nt.CallKind.FunctionCall && value.target != none && not value.target.defaultDestructor
+    else:
+        ret false
     ..
-    state.tryContextDepth = state.tryContextDepth + 1
-    callValue $str, callError error = emitExpr(state, call)
-    state.tryContextDepth = state.tryContextDepth - 1
-    if callError.nok():
-        throw callError
+..
+
+emitTryCall(state LoweringState*, call nt.Expr*, destination str, forwardResult bool) !$str:
+    if destination.countBytes() > 0:
+        ret try emitDirectCallToDestination(state, call, destination, forwardResult)
     ..
-    defer callValue.free()
-    aggregateType := try typeName(callType)
-    defer aggregateType.free()
-    errorValueId := try strconv.formatUint(state.nextValue)
-    defer errorValueId.free()
+    ret try emitExpr(state, call)
+..
+
+emitTryErrorReturn(state LoweringState*, errorValue ErrorOperand) !void:
+    outPointerReturn := try usesThrowingStructOutPointer(state.returnType)
+    if outPointerReturn:
+        try state.output.appendBorrowed("  ret %type.error ")
+        try appendErrorOperand(state.output, errorValue)
+        try state.output.appendBorrowed("\n")
+    else:
+        returnType := try typeName(state.returnType)
+        defer returnType.free()
+        propagated := state.nextValue
+        state.nextValue = state.nextValue + 1
+        try state.output.appendBorrowed("  %v")
+        try state.output.appendUint(propagated)
+        try state.output.appendBorrowed(" = insertvalue ")
+        try state.output.appendCopy(returnType)
+        try state.output.appendBorrowed(" zeroinitializer, %type.error ")
+        try appendErrorOperand(state.output, errorValue)
+        try state.output.appendBorrowed(", 0\n  ret ")
+        try state.output.appendCopy(returnType)
+        try state.output.appendBorrowed(" %v")
+        try state.output.appendUint(propagated)
+        try state.output.appendBorrowed("\n")
+    ..
+..
+
+emitTryBranch(state LoweringState*, call nt.Expr*, errorValue ErrorOperand) !void:
+    errorCodeId := state.nextValue
     state.nextValue = state.nextValue + 1
-    errorCodeId := try strconv.formatUint(state.nextValue)
-    defer errorCodeId.free()
+    failedId := state.nextValue
     state.nextValue = state.nextValue + 1
-    failedId := try strconv.formatUint(state.nextValue)
-    defer failedId.free()
-    state.nextValue = state.nextValue + 1
-    branchId := try strconv.formatUint(state.nextBlock)
-    defer branchId.free()
+    branchId := state.nextBlock
     state.nextBlock = state.nextBlock + 1
-    failedLabel := try strings.concat("try_failed_", branchId)
-    defer failedLabel.free()
-    successLabel := try strings.concat("try_success_", branchId)
-    defer successLabel.free()
     try state.output.appendBorrowed("  %v")
-    try state.output.appendCopy(errorValueId)
-    try state.output.appendBorrowed(" = extractvalue ")
-    try state.output.appendCopy(aggregateType)
-    try state.output.appendBorrowed(" ")
-    try state.output.appendCopy(callValue)
-    try state.output.appendBorrowed(", 0\n  %v")
-    try state.output.appendCopy(errorCodeId)
-    try state.output.appendBorrowed(" = extractvalue %type.error %v")
-    try state.output.appendCopy(errorValueId)
+    try state.output.appendUint(errorCodeId)
+    try state.output.appendBorrowed(" = extractvalue %type.error ")
+    try appendErrorOperand(state.output, errorValue)
     try state.output.appendBorrowed(", 1\n  %v")
-    try state.output.appendCopy(failedId)
+    try state.output.appendUint(failedId)
     try state.output.appendBorrowed(" = icmp ne i32 %v")
-    try state.output.appendCopy(errorCodeId)
+    try state.output.appendUint(errorCodeId)
     try state.output.appendBorrowed(", 0\n  br i1 %v")
-    try state.output.appendCopy(failedId)
-    try state.output.appendBorrowed(", label %")
-    try state.output.appendCopy(failedLabel)
-    try state.output.appendBorrowed(", label %")
-    try state.output.appendCopy(successLabel)
-    try state.output.appendBorrowed("\n")
-    try state.output.appendCopy(failedLabel)
+    try state.output.appendUint(failedId)
+    try state.output.appendBorrowed(", label %try_failed_")
+    try state.output.appendUint(branchId)
+    try state.output.appendBorrowed(", label %try_success_")
+    try state.output.appendUint(branchId)
+    try state.output.appendBorrowed("\ntry_failed_")
+    try state.output.appendUint(branchId)
     try state.output.appendBorrowed(":\n")
     activeDefers := state.deferFrame
     snapshot := activeDefers
@@ -4546,52 +5380,93 @@ emitTry(state LoweringState*, call nt.Expr*) !$str:
         snapshot = snapshot.parent
     ..
     try emitDefersUntil(state, none, true)
-    errorValue := try strings.concat("%v", errorValueId)
-    defer errorValue.free()
-    tracedError := try appendTracePush(state, errorValue, try expressionSourcePosition(call))
-    defer tracedError.free()
-    returnType := try typeName(state.returnType)
-    defer returnType.free()
-    propagated := try strconv.formatUint(state.nextValue)
-    defer propagated.free()
-    state.nextValue = state.nextValue + 1
-    try state.output.appendBorrowed("  %v")
-    try state.output.appendCopy(propagated)
-    try state.output.appendBorrowed(" = insertvalue ")
-    try state.output.appendCopy(returnType)
-    try state.output.appendBorrowed(" zeroinitializer, %type.error ")
-    try state.output.appendCopy(tracedError)
-    try state.output.appendBorrowed(", 0\n  ret ")
-    try state.output.appendCopy(returnType)
-    try state.output.appendBorrowed(" %v")
-    try state.output.appendCopy(propagated)
-    try state.output.appendBorrowed("\n")
+    if state.tracePushSymbol.countBytes() != 0:
+        tracedError := try appendTracePush(state, errorValue, try expressionSourcePosition(call))
+        try emitTryErrorReturn(state, ErrorOperand(text="", valueId=tracedError, isValue=true))
+    else:
+        try emitTryErrorReturn(state, errorValue)
+    ..
     snapshot = activeDefers
     loop snapshot != none:
         snapshot.activeCount = snapshot.savedCount
         snapshot = snapshot.parent
     ..
     state.deferFrame = activeDefers
-    try state.output.appendCopy(successLabel)
+    try state.output.appendBorrowed("try_success_")
+    try state.output.appendUint(branchId)
     try state.output.appendBorrowed(":\n")
-    try setCurrentBlock(state, successLabel)
-    resultType := try throwingValueType(callType)
-    if try isVoidType(resultType):
-        ret try strings.copy("")
+    buffer := [20]u8
+    digits := try strconv.formatUintInto(branchId, slices.fromPtr(addrof buffer[0], 20))
+    state.currentBlock = try strings.concat("try_success_", digits)
+..
+
+emitTry(state LoweringState*, call nt.Expr*, resultDestination str) !$str:
+    callType := try expressionType(call)
+    if not isThrowingType(callType):
+        throw "try expression does not wrap a throwing call"
     ..
-    loweredResultType := try typeName(resultType)
-    defer loweredResultType.free()
-    resultId := try strconv.formatUint(state.nextValue)
-    defer resultId.free()
+    if resultDestination.countBytes() > 0:
+        ret try emitTryWithDestination(state, call, callType, resultDestination, "", true)
+    ..
+    if try usesThrowingStructOutPointer(callType) && canTryDirectOutPointerCall(call):
+        payloadType := try typeName(try throwingValueType(callType))
+        defer payloadType.free()
+        slot := try allocateCallResultSlot(state, payloadType)
+        defer slot.free()
+        ret try emitTryWithDestination(state, call, callType, slot, payloadType, false)
+    ..
+    ret try emitTryWithDestination(state, call, callType, "", "", false)
+..
+
+emitTryWithDestination(state LoweringState*, call nt.Expr*, callType nt.Type*, destination str, payloadType str, forwardResult bool) !$str:
+    state.tryContextDepth = state.tryContextDepth + 1
+    callValue $str, callError error = emitTryCall(state, call, destination, forwardResult)
+    state.tryContextDepth = state.tryContextDepth - 1
+    if callError.nok():
+        throw callError
+    ..
+    defer callValue.free()
+    if destination.countBytes() > 0:
+        try emitTryBranch(state, call, ErrorOperand(text=callValue, valueId=0, isValue=false))
+        if forwardResult:
+            ret ""
+        ..
+        resultId := state.nextValue
+        state.nextValue = state.nextValue + 1
+        try state.output.appendBorrowed("  %v")
+        try state.output.appendUint(resultId)
+        try state.output.appendBorrowed(" = load ")
+        try state.output.appendCopy(payloadType)
+        try state.output.appendBorrowed(", ptr ")
+        try state.output.appendCopy(destination)
+        try state.output.appendBorrowed("\n")
+        ret try ownedValueOperand(resultId)
+    ..
+    aggregateType := try typeName(callType)
+    defer aggregateType.free()
+    errorValueId := state.nextValue
     state.nextValue = state.nextValue + 1
     try state.output.appendBorrowed("  %v")
-    try state.output.appendCopy(resultId)
+    try state.output.appendUint(errorValueId)
+    try state.output.appendBorrowed(" = extractvalue ")
+    try state.output.appendCopy(aggregateType)
+    try state.output.appendBorrowed(" ")
+    try state.output.appendCopy(callValue)
+    try state.output.appendBorrowed(", 0\n")
+    try emitTryBranch(state, call, ErrorOperand(text="", valueId=errorValueId, isValue=true))
+    if try isVoidType(try throwingValueType(callType)):
+        ret ""
+    ..
+    resultId := state.nextValue
+    state.nextValue = state.nextValue + 1
+    try state.output.appendBorrowed("  %v")
+    try state.output.appendUint(resultId)
     try state.output.appendBorrowed(" = extractvalue ")
     try state.output.appendCopy(aggregateType)
     try state.output.appendBorrowed(" ")
     try state.output.appendCopy(callValue)
     try state.output.appendBorrowed(", 1\n")
-    ret try strings.concat("%v", resultId)
+    ret try ownedValueOperand(resultId)
 ..
 
 emitThrow(state LoweringState*, expression nt.Expr*, position org.FilePos) !void:
@@ -4603,102 +5478,84 @@ emitThrow(state LoweringState*, expression nt.Expr*, position org.FilePos) !void
     thrownType := try expressionType(expression)
     loweredThrownType := try typeName(thrownType)
     defer loweredThrownType.free()
-    errorValue $str
     if strings.compare(loweredThrownType, "%type.error"):
-        errorValue = try strings.copy(thrown)
-    elif strings.compare(loweredThrownType, "%type.str"):
-        messagePointerId := try strconv.formatUint(state.nextValue)
-        defer messagePointerId.free()
-        state.nextValue = state.nextValue + 1
-        messageLengthId := try strconv.formatUint(state.nextValue)
-        defer messageLengthId.free()
-        state.nextValue = state.nextValue + 1
-        tooLongId := try strconv.formatUint(state.nextValue)
-        defer tooLongId.free()
-        state.nextValue = state.nextValue + 1
-        clampedLengthId := try strconv.formatUint(state.nextValue)
-        defer clampedLengthId.free()
-        state.nextValue = state.nextValue + 1
-        shortLengthId := try strconv.formatUint(state.nextValue)
-        defer shortLengthId.free()
-        state.nextValue = state.nextValue + 1
-        messageId := try strconv.formatUint(state.nextValue)
-        defer messageId.free()
-        state.nextValue = state.nextValue + 1
-        codeId := try strconv.formatUint(state.nextValue)
-        defer codeId.free()
-        state.nextValue = state.nextValue + 1
-        traceId := try strconv.formatUint(state.nextValue)
-        defer traceId.free()
-        state.nextValue = state.nextValue + 1
-        lengthFieldId := try strconv.formatUint(state.nextValue)
-        defer lengthFieldId.free()
-        state.nextValue = state.nextValue + 1
-        try state.output.appendBorrowed("  %v")
-        try state.output.appendCopy(messagePointerId)
-        try state.output.appendBorrowed(" = extractvalue %type.str ")
-        try state.output.appendCopy(thrown)
-        try state.output.appendBorrowed(", 0\n  %v")
-        try state.output.appendCopy(messageLengthId)
-        try state.output.appendBorrowed(" = extractvalue %type.str ")
-        try state.output.appendCopy(thrown)
-        try state.output.appendBorrowed(", 1\n  %v")
-        try state.output.appendCopy(tooLongId)
-        try state.output.appendBorrowed(" = icmp ugt i64 %v")
-        try state.output.appendCopy(messageLengthId)
-        try state.output.appendBorrowed(", 65535\n  %v")
-        try state.output.appendCopy(clampedLengthId)
-        try state.output.appendBorrowed(" = select i1 %v")
-        try state.output.appendCopy(tooLongId)
-        try state.output.appendBorrowed(", i64 65535, i64 %v")
-        try state.output.appendCopy(messageLengthId)
-        try state.output.appendBorrowed("\n  %v")
-        try state.output.appendCopy(shortLengthId)
-        try state.output.appendBorrowed(" = trunc i64 %v")
-        try state.output.appendCopy(clampedLengthId)
-        try state.output.appendBorrowed(" to i16\n  %v")
-        try state.output.appendCopy(messageId)
-        try state.output.appendBorrowed(" = insertvalue %type.error zeroinitializer, ptr %v")
-        try state.output.appendCopy(messagePointerId)
-        try state.output.appendBorrowed(", 0\n  %v")
-        try state.output.appendCopy(codeId)
-        try state.output.appendBorrowed(" = insertvalue %type.error %v")
-        try state.output.appendCopy(messageId)
-        try state.output.appendBorrowed(", i32 1, 1\n  %v")
-        try state.output.appendCopy(traceId)
-        try state.output.appendBorrowed(" = insertvalue %type.error %v")
-        try state.output.appendCopy(codeId)
-        try state.output.appendBorrowed(", i16 0, 2\n  %v")
-        try state.output.appendCopy(lengthFieldId)
-        try state.output.appendBorrowed(" = insertvalue %type.error %v")
-        try state.output.appendCopy(traceId)
-        try state.output.appendBorrowed(", i16 %v")
-        try state.output.appendCopy(shortLengthId)
-        try state.output.appendBorrowed(", 3\n")
-        errorValue = try strings.concat("%v", lengthFieldId)
-    else:
+        try emitThrowReturn(state, ErrorOperand(text=thrown, valueId=0, isValue=false), position)
+        ret
+    ..
+    if not strings.compare(loweredThrownType, "%type.str"):
         throw "throw requires an error or string value"
     ..
-    defer errorValue.free()
-    tracedError := try appendTracePush(state, errorValue, position)
-    defer tracedError.free()
-    try emitDefersUntil(state, none, true)
-    resultType := try typeName(state.returnType)
-    defer resultType.free()
-    resultId := try strconv.formatUint(state.nextValue)
-    defer resultId.free()
+    messagePointerId := state.nextValue
+    state.nextValue = state.nextValue + 1
+    messageLengthId := state.nextValue
+    state.nextValue = state.nextValue + 1
+    tooLongId := state.nextValue
+    state.nextValue = state.nextValue + 1
+    clampedLengthId := state.nextValue
+    state.nextValue = state.nextValue + 1
+    shortLengthId := state.nextValue
+    state.nextValue = state.nextValue + 1
+    messageId := state.nextValue
+    state.nextValue = state.nextValue + 1
+    codeId := state.nextValue
+    state.nextValue = state.nextValue + 1
+    traceId := state.nextValue
+    state.nextValue = state.nextValue + 1
+    lengthFieldId := state.nextValue
     state.nextValue = state.nextValue + 1
     try state.output.appendBorrowed("  %v")
-    try state.output.appendCopy(resultId)
-    try state.output.appendBorrowed(" = insertvalue ")
-    try state.output.appendCopy(resultType)
-    try state.output.appendBorrowed(" zeroinitializer, %type.error ")
-    try state.output.appendCopy(tracedError)
-    try state.output.appendBorrowed(", 0\n  ret ")
-    try state.output.appendCopy(resultType)
-    try state.output.appendBorrowed(" %v")
-    try state.output.appendCopy(resultId)
-    try state.output.appendBorrowed("\n")
+    try state.output.appendUint(messagePointerId)
+    try state.output.appendBorrowed(" = extractvalue %type.str ")
+    try state.output.appendCopy(thrown)
+    try state.output.appendBorrowed(", 0\n  %v")
+    try state.output.appendUint(messageLengthId)
+    try state.output.appendBorrowed(" = extractvalue %type.str ")
+    try state.output.appendCopy(thrown)
+    try state.output.appendBorrowed(", 1\n  %v")
+    try state.output.appendUint(tooLongId)
+    try state.output.appendBorrowed(" = icmp ugt i64 %v")
+    try state.output.appendUint(messageLengthId)
+    try state.output.appendBorrowed(", 65535\n  %v")
+    try state.output.appendUint(clampedLengthId)
+    try state.output.appendBorrowed(" = select i1 %v")
+    try state.output.appendUint(tooLongId)
+    try state.output.appendBorrowed(", i64 65535, i64 %v")
+    try state.output.appendUint(messageLengthId)
+    try state.output.appendBorrowed("\n  %v")
+    try state.output.appendUint(shortLengthId)
+    try state.output.appendBorrowed(" = trunc i64 %v")
+    try state.output.appendUint(clampedLengthId)
+    try state.output.appendBorrowed(" to i16\n  %v")
+    try state.output.appendUint(messageId)
+    try state.output.appendBorrowed(" = insertvalue %type.error zeroinitializer, ptr %v")
+    try state.output.appendUint(messagePointerId)
+    try state.output.appendBorrowed(", 0\n  %v")
+    try state.output.appendUint(codeId)
+    try state.output.appendBorrowed(" = insertvalue %type.error %v")
+    try state.output.appendUint(messageId)
+    try state.output.appendBorrowed(", i32 1, 1\n  %v")
+    try state.output.appendUint(traceId)
+    try state.output.appendBorrowed(" = insertvalue %type.error %v")
+    try state.output.appendUint(codeId)
+    try state.output.appendBorrowed(", i16 0, 2\n  %v")
+    try state.output.appendUint(lengthFieldId)
+    try state.output.appendBorrowed(" = insertvalue %type.error %v")
+    try state.output.appendUint(traceId)
+    try state.output.appendBorrowed(", i16 %v")
+    try state.output.appendUint(shortLengthId)
+    try state.output.appendBorrowed(", 3\n")
+    try emitThrowReturn(state, ErrorOperand(text="", valueId=lengthFieldId, isValue=true), position)
+..
+
+emitThrowReturn(state LoweringState*, errorValue ErrorOperand, position org.FilePos) !void:
+    if state.tracePushSymbol.countBytes() != 0:
+        tracedError := try appendTracePush(state, errorValue, position)
+        try emitDefersUntil(state, none, true)
+        try emitTryErrorReturn(state, ErrorOperand(text="", valueId=tracedError, isValue=true))
+    else:
+        try emitDefersUntil(state, none, true)
+        try emitTryErrorReturn(state, errorValue)
+    ..
 ..
 
 emitLogicalBinary(state LoweringState*, operation u8, leftExpr nt.Expr*, rightExpr nt.Expr*) !$str:
@@ -4776,8 +5633,6 @@ emitProtoEquality(state LoweringState*, prototypeType nt.Type*, left str, right 
         defer rightId.free()
         state.nextValue = state.nextValue + 1
         compareValueId := state.nextValue
-        compareId := try strconv.formatUint(compareValueId)
-        defer compareId.free()
         state.nextValue = state.nextValue + 1
         index := try strconv.formatUint(protoFieldIndex)
         defer index.free()
@@ -4798,15 +5653,22 @@ emitProtoEquality(state LoweringState*, prototypeType nt.Type*, left str, right 
         try state.output.appendBorrowed(", ")
         try state.output.appendCopy(index)
         try state.output.appendBorrowed("\n  %v")
-        try state.output.appendCopy(compareId)
-        try state.output.appendBorrowed(" = icmp eq ptr %v")
-        try state.output.appendCopy(leftId)
-        try state.output.appendBorrowed(", %v")
-        try state.output.appendCopy(rightId)
-        try state.output.appendBorrowed("\n")
+        try state.output.appendUint(compareValueId)
         if protoFieldIndex == 0:
+            try state.output.appendBorrowed(" = call i1 @")
+            try state.output.appendOwned(try declarationLinkName(try coreRuntimeFunction("samePrototypeVTable")))
+            try state.output.appendBorrowed("(ptr %v")
+            try state.output.appendCopy(leftId)
+            try state.output.appendBorrowed(", ptr %v")
+            try state.output.appendCopy(rightId)
+            try state.output.appendBorrowed(")\n")
             comparison0Id = compareValueId
         else:
+            try state.output.appendBorrowed(" = icmp eq ptr %v")
+            try state.output.appendCopy(leftId)
+            try state.output.appendBorrowed(", %v")
+            try state.output.appendCopy(rightId)
+            try state.output.appendBorrowed("\n")
             comparison1Id = compareValueId
         ..
     ..
@@ -5109,9 +5971,79 @@ integerWidthName(name str) u64:
     ret 0
 ..
 
-coerceIntegerValue(state LoweringState*, value str, source nt.Type*, target nt.Type*) !$str:
+floatWidthName(name str) u64:
+    if strings.compare(name, "half"): ret 16 ..
+    if strings.compare(name, "float"): ret 32 ..
+    if strings.compare(name, "double"): ret 64 ..
+    if strings.compare(name, "fp128"): ret 128 ..
+    ret 0
+..
+
+# An empty result means the existing operand can be reused.
+convertCallArgument(state LoweringState*, value str, source nt.Type*, target nt.Type*, callType nt.Type**) !$str:
+    sourceInteger := checker.isIntegerType(source)
+    targetInteger := checker.isIntegerType(target)
+    sourceFloat := checker.isFloatType(source)
+    targetFloat := checker.isFloatType(target)
+    if (sourceInteger == false && sourceFloat == false) || (targetInteger == false && targetFloat == false):
+        ret ""
+    ..
+    unsafe: *callType = target ..
+    if sourceInteger && targetInteger:
+        ret try convertIntegerValue(state, value, source, target)
+    ..
+    sourceName := try loweredTypeName(state, source)
+    defer sourceName.free()
+    targetName := try loweredTypeName(state, target)
+    defer targetName.free()
+    sourceWidth := integerWidthName(sourceName)
+    if sourceFloat:
+        sourceWidth = floatWidthName(sourceName)
+    ..
+    targetWidth := integerWidthName(targetName)
+    if targetFloat:
+        targetWidth = floatWidthName(targetName)
+    ..
+    if sourceWidth == 0 || targetWidth == 0:
+        ret ""
+    ..
+    opcode str
+    if sourceInteger && targetFloat:
+        opcode = "sitofp"
+        if checker.isUnsignedType(source): opcode = "uitofp" ..
+    elif sourceFloat && targetInteger:
+        opcode = "fptosi"
+        if checker.isUnsignedType(target): opcode = "fptoui" ..
+    elif sourceFloat && targetFloat:
+        if sourceWidth < targetWidth:
+            opcode = "fpext"
+        elif sourceWidth > targetWidth:
+            opcode = "fptrunc"
+        else:
+            ret ""
+        ..
+    else:
+        ret ""
+    ..
+    id := state.nextValue
+    state.nextValue = state.nextValue + 1
+    try state.output.appendBorrowed("  %v")
+    try state.output.appendUint(id)
+    try state.output.appendBorrowed(" = ")
+    try state.output.appendBorrowed(opcode)
+    try state.output.appendBorrowed(" ")
+    try state.output.appendCopy(sourceName)
+    try state.output.appendBorrowed(" ")
+    try state.output.appendCopy(value)
+    try state.output.appendBorrowed(" to ")
+    try state.output.appendCopy(targetName)
+    try state.output.appendBorrowed("\n")
+    ret try ownedValueOperand(id)
+..
+
+convertIntegerValue(state LoweringState*, value str, source nt.Type*, target nt.Type*) !$str:
     if not checker.isIntegerType(source) || not checker.isIntegerType(target):
-        ret try strings.copy(value)
+        ret ""
     ..
     sourceName := try loweredTypeName(state, source)
     defer sourceName.free()
@@ -5120,7 +6052,7 @@ coerceIntegerValue(state LoweringState*, value str, source nt.Type*, target nt.T
     sourceWidth := integerWidthName(sourceName)
     targetWidth := integerWidthName(targetName)
     if sourceWidth == 0 || targetWidth == 0 || sourceWidth == targetWidth:
-        ret try strings.copy(value)
+        ret ""
     ..
     opcode str
     if sourceWidth > targetWidth:
@@ -5130,11 +6062,10 @@ coerceIntegerValue(state LoweringState*, value str, source nt.Type*, target nt.T
     else:
         opcode = "sext"
     ..
-    id := try strconv.formatUint(state.nextValue)
-    defer id.free()
+    id := state.nextValue
     state.nextValue = state.nextValue + 1
     try state.output.appendBorrowed("  %v")
-    try state.output.appendCopy(id)
+    try state.output.appendUint(id)
     try state.output.appendBorrowed(" = ")
     try state.output.appendCopy(opcode)
     try state.output.appendBorrowed(" ")
@@ -5144,7 +6075,16 @@ coerceIntegerValue(state LoweringState*, value str, source nt.Type*, target nt.T
     try state.output.appendBorrowed(" to ")
     try state.output.appendCopy(targetName)
     try state.output.appendBorrowed("\n")
-    ret try strings.concat("%v", id)
+    ret try ownedValueOperand(id)
+..
+
+coerceIntegerValue(state LoweringState*, value str, source nt.Type*, target nt.Type*) !$str:
+    converted := try convertIntegerValue(state, value, source, target)
+    if converted.countBytes() != 0:
+        ret move converted
+    ..
+    converted.free()
+    ret try strings.copy(value)
 ..
 
 normalizeGepIndex(state LoweringState*, value str, source nt.Type*) !$str:
@@ -5178,6 +6118,11 @@ normalizeGepIndex(state LoweringState*, value str, source nt.Type*) !$str:
 
 lowerReturnValue(state LoweringState*, expression nt.Expr*) !$str:
     if expression == none:
+        ret try strings.alloc(0)
+    ..
+    if try canForwardThrowingStructReturn(state, expression):
+        forwarded := try emitTry(state, forwardedTryCall(expression), "%result.out")
+        forwarded.free()
         ret try strings.alloc(0)
     ..
     value := try emitExpr(state, expression)
@@ -5221,7 +6166,9 @@ lowerReturnValue(state LoweringState*, expression nt.Expr*) !$str:
 ..
 
 emitReturn(state LoweringState*, expression nt.Expr*) !void:
-    resultType := try typeName(state.returnType)
+    outPointerReturn := try usesThrowingStructOutPointer(state.returnType)
+    forwardedOutPointerReturn := try canForwardThrowingStructReturn(state, expression)
+    resultType := try functionReturnType(state.returnType)
     defer resultType.free()
     value := try lowerReturnValue(state, expression)
     defer value.free()
@@ -5236,6 +6183,18 @@ emitReturn(state LoweringState*, expression nt.Expr*) !void:
         inner := try throwingValueType(state.returnType)
         if try isVoidType(inner):
             try state.output.appendBorrowed("  ret { %type.error } zeroinitializer\n")
+        elif outPointerReturn:
+            if forwardedOutPointerReturn:
+                try state.output.appendBorrowed("  ret %type.error zeroinitializer\n")
+            else:
+                valueType := try typeName(inner)
+                defer valueType.free()
+                try state.output.appendBorrowed("  store ")
+                try state.output.appendCopy(valueType)
+                try state.output.appendBorrowed(" ")
+                try state.output.appendCopy(value)
+                try state.output.appendBorrowed(", ptr %result.out\n  ret %type.error zeroinitializer\n")
+            ..
         else:
             valueType := try typeName(inner)
             defer valueType.free()
@@ -5300,13 +6259,64 @@ emitDeferred(state LoweringState*, statement nt.Stmt*, failing bool) !void:
     ..
 ..
 
+emitDestructorAt(state LoweringState*, valueType nt.Type*, address str) !void:
+    destructor := defaultDestructorForType(valueType, 0)
+    if destructor != none:
+        try state.output.appendBorrowed("  call void @")
+        try state.output.appendOwned(try declarationLinkName(destructor))
+        try state.output.appendBorrowed("(")
+        if not (try declarationNoContext(destructor)):
+            try state.output.appendBorrowed("ptr ")
+            try appendContextPointer(state.output, state)
+            try state.output.appendBorrowed(", ")
+        ..
+        try state.output.appendBorrowed("ptr ")
+        try state.output.appendCopy(address)
+        try state.output.appendBorrowed(")\n")
+        ret
+    ..
+
+    declaration := try structDeclaration(valueType)
+    match declaration.kind as kind:
+    case dclr.DeclKind.Struct:
+        typeText := try loweredTypeName(state, valueType)
+        defer typeText.free()
+        index := kind.fields.count()
+        loop index > 0:
+            index = index - 1
+            field := try kind.fields.get(index)
+            match field.kind as member:
+            case dclr.DeclKind.Field:
+                if not nt.hasBoxedPrototypeField(member.type, 0):
+                    continue
+                ..
+                id := try strconv.formatUint(state.nextValue)
+                defer id.free()
+                state.nextValue = state.nextValue + 1
+                fieldAddress := try strings.concat("%v", id)
+                defer fieldAddress.free()
+                try state.output.appendBorrowed("  ")
+                try state.output.appendCopy(fieldAddress)
+                try state.output.appendBorrowed(" = getelementptr ")
+                try state.output.appendCopy(typeText)
+                try state.output.appendBorrowed(", ptr ")
+                try state.output.appendCopy(address)
+                try state.output.appendBorrowed(", i32 0, i32 ")
+                try state.output.appendUint(index)
+                try state.output.appendBorrowed("\n")
+                try emitDestructorAt(state, member.type, fieldAddress)
+            else:
+                throw "checked structure contains a non-field declaration"
+            ..
+        ..
+    else:
+        throw "automatic destructor has no implementation"
+    ..
+..
+
 emitAutomaticDestructor(state LoweringState*, declaration dclr.Decl*) !void:
     if declaration == none:
         throw "automatic destructor action has no owner declaration"
-    ..
-    destructor := defaultDestructorForType(declarationValueType(declaration), 0)
-    if destructor == none:
-        throw "automatic destructor action has no explicitly marked destructor"
     ..
     id := try strconv.formatUint(declaration.id)
     defer id.free()
@@ -5333,19 +6343,11 @@ emitAutomaticDestructor(state LoweringState*, declaration dclr.Decl*) !void:
     try state.output.appendCopy(callLabel)
     try state.output.appendBorrowed(":\n  store i1 false, ptr %destructor.live")
     try state.output.appendCopy(id)
-    try state.output.appendBorrowed("\n  call void @")
-    symbol := try declarationLinkName(destructor)
-    defer symbol.free()
-    try state.output.appendCopy(symbol)
-    try state.output.appendBorrowed("(")
-    if not (try declarationNoContext(destructor)):
-        try state.output.appendBorrowed("ptr ")
-        try appendContextPointer(state.output, state)
-        try state.output.appendBorrowed(", ")
-    ..
-    try state.output.appendBorrowed("ptr %slot")
-    try state.output.appendCopy(id)
-    try state.output.appendBorrowed(")\n  br label %destructor.end")
+    try state.output.appendBorrowed("\n")
+    address := try strings.concat("%slot", id)
+    defer address.free()
+    try emitDestructorAt(state, declarationValueType(declaration), address)
+    try state.output.appendBorrowed("  br label %destructor.end")
     try state.output.appendCopy(endLabel)
     try state.output.appendBorrowed("\ndestructor.end")
     try state.output.appendCopy(endLabel)
@@ -5403,7 +6405,7 @@ emitBody(state LoweringState*, statements nt.NodeArray[nt.Stmt*]) !bool:
     if state.deferFrame == none:
         for i := 0 to state.functionArguments.count():
             argument := try state.functionArguments.get(i)
-            if defaultDestructorForType(declarationValueType(argument), 0) != none:
+            if hasAutomaticDestructor(declarationValueType(argument)):
                 try frame.actions.pushRight(CleanupAction(kind=1, statement=none, declaration=argument))
                 frame.activeCount = frame.activeCount + 1
             ..
@@ -5809,13 +6811,16 @@ emitIfChain(state LoweringState*, condition nt.Expr*, body nt.Stmt*, next nt.Stm
 emitMatch(state LoweringState*, value nt.Stmt.Match*) !bool:
     matchType := try expressionType(value.expression)
     unionDecl := try structDeclaration(matchType)
+    # The scrutinee representation can be a pointer even when a case binding
+    # exposes the variant by value, as with an owned union pointer.
+    ownerIsPointer := loweredPointerTarget(matchType, 0) != none
     isPointerMatch := value.pointerMode
     unionSymbol := try typeIdentity(unionDecl)
     defer unionSymbol.free()
     unionType := try strings.concat("%", unionSymbol)
     defer unionType.free()
     ownerPointer str
-    if value.pointerMode:
+    if ownerIsPointer:
         ownerPointer = try emitExpr(state, value.expression)
     else:
         if try isAssignableExpression(value.expression):
@@ -5885,8 +6890,6 @@ emitMatch(state LoweringState*, value nt.Stmt.Match*) !bool:
         ..
         variant := item.decl
         info := try unionVariantInfo(variant)
-        tag := try strconv.formatUint(info.tag)
-        defer tag.free()
         armIndex := try strconv.formatUint(i)
         defer armIndex.free()
         casePrefix := try strings.concat("match_case_", matchId)
@@ -5896,7 +6899,7 @@ emitMatch(state LoweringState*, value nt.Stmt.Match*) !bool:
         fullCaseLabel := try strings.concat(caseLabel, armIndex)
         defer fullCaseLabel.free()
         try state.output.appendBorrowed("    i32 ")
-        try state.output.appendCopy(tag)
+        try state.output.appendUint(info.tag)
         try state.output.appendBorrowed(", label %")
         try state.output.appendCopy(fullCaseLabel)
         try state.output.appendBorrowed("\n")
@@ -5920,12 +6923,10 @@ emitMatch(state LoweringState*, value nt.Stmt.Match*) !bool:
         binding MatchBinding
         if value.bindingDecl != none:
             if isPointerMatch:
-                bindingId := try strconv.formatUint(value.bindingDecl.id)
-                defer bindingId.free()
                 try state.output.appendBorrowed("  store ptr %v")
                 try state.output.appendCopy(payloadPointerId)
                 try state.output.appendBorrowed(", ptr %slot")
-                try state.output.appendCopy(bindingId)
+                try state.output.appendUint(value.bindingDecl.id)
                 try state.output.appendBorrowed("\n")
             ..
             binding = MatchBinding(
@@ -5955,7 +6956,7 @@ emitMatch(state LoweringState*, value nt.Stmt.Match*) !bool:
         if value.bindingDecl != none:
             bindingId := try strconv.formatUint(value.bindingDecl.id)
             defer bindingId.free()
-            if isPointerMatch:
+            if ownerIsPointer:
                 try state.output.appendBorrowed("  store ptr ")
                 try state.output.appendCopy(ownerPointer)
                 try state.output.appendBorrowed(", ptr %slot")
@@ -5983,7 +6984,7 @@ emitMatch(state LoweringState*, value nt.Stmt.Match*) !bool:
                 declaration=value.bindingDecl,
                 pointerId=value.bindingDecl.id,
                 pointerKind=2,
-                isPointer=isPointerMatch,
+                isPointer=ownerIsPointer,
                 parent=previousBindings,
             )
             state.matchBindings = addrof binding
@@ -6009,29 +7010,44 @@ emitMatch(state LoweringState*, value nt.Stmt.Match*) !bool:
 ..
 
 appendFunctionSignature(out builder.Builder*, declaration dclr.Decl*, returnType nt.Type*, isDefinition bool) !void:
-    resultType := try typeName(returnType)
+    resultType := try functionReturnType(returnType)
     defer resultType.free()
-    symbol := try declarationLinkName(declaration)
-    defer symbol.free()
     if isDefinition:
         try out.appendBorrowed("define ")
+        if declaration.exportName != "":
+            if platform.isWindows():
+                try out.appendBorrowed("dso_local dllexport ")
+            ..
+        elif gl.DLL_OUTPUT && not platform.isWindows():
+            try out.appendBorrowed("hidden ")
+        ..
     else:
         try out.appendBorrowed("declare ")
     ..
     try out.appendCopy(resultType)
     try out.appendBorrowed(" @")
-    try out.appendCopy(symbol)
+    try out.appendOwned(try declarationLinkName(declaration))
     try out.appendBorrowed("(")
+    hasLeadingArgument := false
+    if try usesThrowingStructOutPointer(returnType):
+        try out.appendBorrowed("ptr")
+        if isDefinition:
+            try out.appendBorrowed(" %result.out")
+        ..
+        hasLeadingArgument = true
+    ..
     noContext := try declarationNoContext(declaration)
     if not noContext:
+        if hasLeadingArgument: try out.appendBorrowed(", ") ..
         try out.appendBorrowed("ptr")
         if isDefinition:
             try out.appendBorrowed(" %ctx.in")
         ..
+        hasLeadingArgument = true
     ..
     receiver := try methodReceiver(declaration)
     if receiver != none:
-        if not noContext:
+        if hasLeadingArgument:
             try out.appendBorrowed(", ")
         ..
         match receiver.kind as receiverKind:
@@ -6044,15 +7060,14 @@ appendFunctionSignature(out builder.Builder*, declaration dclr.Decl*, returnType
         ..
         if isDefinition:
             try out.appendBorrowed(" %arg")
-            receiverId := try strconv.formatUint(receiver.id)
-            defer receiverId.free()
-            try out.appendCopy(receiverId)
+            try out.appendUint(receiver.id)
         ..
+        hasLeadingArgument = true
     ..
     match declaration.kind as kind:
     case dclr.DeclKind.Function:
         for i := 0 to kind.args.count():
-            if i != 0 || not noContext || receiver != none:
+            if hasLeadingArgument:
                 try out.appendBorrowed(", ")
             ..
             argument := try kind.args.get(i)
@@ -6063,6 +7078,7 @@ appendFunctionSignature(out builder.Builder*, declaration dclr.Decl*, returnType
                     try out.appendBorrowed(" ")
                     try appendArgumentName(out, argument)
                 ..
+                hasLeadingArgument = true
             else:
                 throw "function argument has no argument declaration"
             ..
@@ -6078,18 +7094,16 @@ appendFunctionSignature(out builder.Builder*, declaration dclr.Decl*, returnType
     ..
 ..
 
-sourceFunctionName(declaration dclr.Decl*) !$str:
+sourceFunctionName(declaration dclr.Decl*) !str:
     match declaration.kind as kind:
     case dclr.DeclKind.Function:
-        ret try strings.copy(kind.name)
+        ret strings.fromPtrNoCopy(strings.toPtr(kind.name), kind.name.countBytes())
     else:
         throw "trace site does not belong to a function"
     ..
 ..
 
-emitFunction(out builder.Builder*, declaration dclr.Decl*, returnType nt.Type*, body nt.Stmt*, tracePushSymbol str) !void:
-    symbolForTrace := try declarationLinkName(declaration)
-    defer symbolForTrace.free()
+emitFunction(out builder.Builder*, reflection ReflectionEmission*, declaration dclr.Decl*, returnType nt.Type*, body nt.Stmt*, tracePushSymbol str) !void:
     try appendFunctionSignature(out, declaration, returnType, true)
     entryAllocas := try builder.new()
     defer entryAllocas.free()
@@ -6097,6 +7111,8 @@ emitFunction(out builder.Builder*, declaration dclr.Decl*, returnType nt.Type*, 
     defer entryInitializers.free()
     entryValueInitializers := try builder.new()
     defer entryValueInitializers.free()
+    idBuffer := [20]u8
+    idScratch := slices.fromPtr(addrof idBuffer[0], 20)
     receiver := try methodReceiver(declaration)
     if receiver != none:
         receiverType nt.Type* = none
@@ -6108,8 +7124,7 @@ emitFunction(out builder.Builder*, declaration dclr.Decl*, returnType nt.Type*, 
         else:
             throw "method receiver has no value type"
         ..
-        id := try strconv.formatUint(receiver.id)
-        defer id.free()
+        id := try strconv.formatUintInto(receiver.id, idScratch)
         argumentType := try typeName(receiverType)
         defer argumentType.free()
         try appendAlloca(addrof entryAllocas, "%slot", id, argumentType, "", "")
@@ -6127,8 +7142,7 @@ emitFunction(out builder.Builder*, declaration dclr.Decl*, returnType nt.Type*, 
             argument := try functionKind.args.get(i)
             match argument.kind as argumentKind:
             case dclr.DeclKind.Argument:
-                id := try strconv.formatUint(argument.id)
-                defer id.free()
+                id := try strconv.formatUintInto(argument.id, idScratch)
                 argumentType := try typeName(argumentKind.type)
                 defer argumentType.free()
                 try appendAlloca(addrof entryAllocas, "%slot", id, argumentType, "", "")
@@ -6149,13 +7163,19 @@ emitFunction(out builder.Builder*, declaration dclr.Decl*, returnType nt.Type*, 
     ..
     hasContext := not (try declarationNoContext(declaration))
     localContextId := try appendFunctionContextSlot(addrof entryAllocas, addrof entryInitializers, declaration, hasContext)
-    traceFunction := try sourceFunctionName(declaration)
-    defer traceFunction.free()
+    traceFunction := ""
+    traceNamespaceHash u64 = 0
+    if tracePushSymbol.countBytes() != 0:
+        traceFunction = try sourceFunctionName(declaration)
+        symbolForTrace := try declarationLinkName(declaration)
+        defer symbolForTrace.free()
+        traceNamespaceHash = hash.string(symbolForTrace)
+    ..
     traceGlobals := try builder.new()
     defer traceGlobals.free()
-    bodyOutput := try builder.new()
+    bodyOutput := try builder.newDirect()
     defer bodyOutput.free()
-    state := LoweringState(output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, functionArguments=functionArgumentDeclarations(declaration), hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock=try strings.copy("entry"), matchBindings=none, genericTypeArgs=nt.emptyTypeArray(), genericTypeParams=dclr.emptyDeclArray(), tryContextDepth=0, tracePushSymbol=tracePushSymbol, traceFunction=try strings.copy(traceFunction), traceFile=declaration.module.path, traceNamespaceHash=hash.string(symbolForTrace), traceGlobals=addrof traceGlobals, nextTraceSite=0)
+    state := LoweringState(reflection=reflection, output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, functionArguments=functionArgumentDeclarations(declaration), hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock="entry", matchBindings=none, genericTypeArgs=nt.emptyTypeArray(), genericTypeParams=dclr.emptyDeclArray(), tryContextDepth=0, tracePushSymbol=tracePushSymbol, traceFunction=traceFunction, traceFile=declaration.module.path, traceNamespaceHash=traceNamespaceHash, traceGlobals=addrof traceGlobals, nextTraceSite=0)
     loopSlots := try newLoopSlotList()
     defer loopSlots.free()
     try emitForLoopIndexAllocas(addrof state, body, addrof loopSlots)
@@ -6164,41 +7184,40 @@ emitFunction(out builder.Builder*, declaration dclr.Decl*, returnType nt.Type*, 
         resultType := try typeName(returnType)
         defer resultType.free()
         if isThrowingType(returnType):
-            try state.output.appendBorrowed("  ret ")
-            try state.output.appendCopy(resultType)
-            try state.output.appendBorrowed(" zeroinitializer\n")
+            if try usesThrowingStructOutPointer(returnType):
+                try state.output.appendBorrowed("  ret %type.error zeroinitializer\n")
+            else:
+                try state.output.appendBorrowed("  ret ")
+                try state.output.appendCopy(resultType)
+                try state.output.appendBorrowed(" zeroinitializer\n")
+            ..
         elif strings.compare(resultType, "void"):
             try state.output.appendBorrowed("  ret void\n")
         else:
-            throw try strings.concat("non-void function body does not end in a lowered return: ", symbolForTrace)
+            symbol := try declarationLinkName(declaration)
+            defer symbol.free()
+            throw try strings.concat("non-void function body does not end in a lowered return: ", symbol)
         ..
     ..
-    entryAllocaText := try entryAllocas.build()
-    defer entryAllocaText.free()
-    entryInitializerText := try entryInitializers.build()
-    defer entryInitializerText.free()
-    entryValueInitializerText := try entryValueInitializers.build()
-    defer entryValueInitializerText.free()
-    bodyText := try bodyOutput.build()
-    defer bodyText.free()
-    try out.appendCopy(entryAllocaText)
-    try out.appendCopy(entryInitializerText)
-    try out.appendCopy(entryValueInitializerText)
-    try out.appendCopy(bodyText)
+    try out.appendOwned(try entryAllocas.build())
+    try out.appendOwned(try entryInitializers.build())
+    try out.appendOwned(try entryValueInitializers.build())
+    try out.appendOwned(try bodyOutput.build())
     try out.appendBorrowed("}\n")
-    traceGlobalsText := try traceGlobals.build()
-    defer traceGlobalsText.free()
-    try out.appendCopy(traceGlobalsText)
+    try out.appendOwned(try traceGlobals.build())
 ..
 
 appendSpecializedSignature(out builder.Builder*, specialization nt.Specialization*, symbol str, isDefinition bool) !void:
     functionType := nt.loadTypeNode(specialization.concreteType)
     match addrof functionType as signature:
     case nt.Type.Function:
-        resultType := try typeName(signature.returnType)
+        resultType := try functionReturnType(signature.returnType)
         defer resultType.free()
         if isDefinition:
             try out.appendBorrowed("define ")
+            if gl.DLL_OUTPUT && not platform.isWindows():
+                try out.appendBorrowed("hidden ")
+            ..
         else:
             try out.appendBorrowed("declare ")
         ..
@@ -6206,16 +7225,26 @@ appendSpecializedSignature(out builder.Builder*, specialization nt.Specializatio
         try out.appendBorrowed(" @")
         try out.appendCopy(symbol)
         try out.appendBorrowed("(")
+        hasLeadingArgument := false
+        if try usesThrowingStructOutPointer(signature.returnType):
+            try out.appendBorrowed("ptr")
+            if isDefinition:
+                try out.appendBorrowed(" %result.out")
+            ..
+            hasLeadingArgument = true
+        ..
         noContext := try declarationNoContext(specialization.template)
         if not noContext:
+            if hasLeadingArgument: try out.appendBorrowed(", ") ..
             try out.appendBorrowed("ptr")
             if isDefinition:
                 try out.appendBorrowed(" %ctx.in")
             ..
+            hasLeadingArgument = true
         ..
         receiver := try methodReceiver(specialization.template)
         if receiver != none:
-            if not noContext:
+            if hasLeadingArgument:
                 try out.appendBorrowed(", ")
             ..
             match receiver.kind as receiverKind:
@@ -6223,25 +7252,22 @@ appendSpecializedSignature(out builder.Builder*, specialization nt.Specializatio
                 try appendType(out, receiverKind.type)
                 if isDefinition:
                     try out.appendBorrowed(" %arg")
-                    receiverId := try strconv.formatUint(receiver.id)
-                    defer receiverId.free()
-                    try out.appendCopy(receiverId)
+                    try out.appendUint(receiver.id)
                 ..
+                hasLeadingArgument = true
             case dclr.DeclKind.Variable:
                 try appendType(out, receiverKind.type)
                 if isDefinition:
                     try out.appendBorrowed(" %arg")
-                    receiverId := try strconv.formatUint(receiver.id)
-                    defer receiverId.free()
-                    try out.appendCopy(receiverId)
+                    try out.appendUint(receiver.id)
                 ..
+                hasLeadingArgument = true
             else:
                 throw "specialized method receiver has no value type"
             ..
         ..
-        hasLeadingArgument := not noContext || receiver != none
         for i := 0 to specialization.concreteHeader.fields.count():
-            if i != 0 || hasLeadingArgument:
+            if hasLeadingArgument:
                 try out.appendBorrowed(", ")
             ..
             fieldPtr := try specialization.concreteHeader.fields.get(i)
@@ -6256,6 +7282,7 @@ appendSpecializedSignature(out builder.Builder*, specialization nt.Specializatio
                     try out.appendBorrowed(" ")
                     try appendArgumentName(out, argument.decl)
                 ..
+                hasLeadingArgument = true
             else:
                 throw "specialized function header has a non-argument field"
             ..
@@ -6271,7 +7298,7 @@ appendSpecializedSignature(out builder.Builder*, specialization nt.Specializatio
     ..
 ..
 
-emitSpecializedFunction(out builder.Builder*, specialization nt.Specialization*, tracePushSymbol str) !void:
+emitSpecializedFunction(out builder.Builder*, reflection ReflectionEmission*, specialization nt.Specialization*, tracePushSymbol str) !void:
     if specialization.concreteHeader == none || specialization.concreteBody == none:
         throw "function specialization is missing its checked concrete body"
     ..
@@ -6337,11 +7364,15 @@ emitSpecializedFunction(out builder.Builder*, specialization nt.Specialization*,
     case nt.Type.Function:
         hasContext := not (try declarationNoContext(specialization.template))
         localContextId := try appendFunctionContextSlot(addrof entryAllocas, addrof entryInitializers, specialization.template, hasContext)
-        traceFunction := try sourceFunctionName(specialization.template)
-        defer traceFunction.free()
-        bodyOutput := try builder.new()
+        traceFunction := ""
+        traceNamespaceHash u64 = 0
+        if tracePushSymbol.countBytes() != 0:
+            traceFunction = try sourceFunctionName(specialization.template)
+            traceNamespaceHash = hash.string(symbol)
+        ..
+        bodyOutput := try builder.newDirect()
         defer bodyOutput.free()
-        state := LoweringState(output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=signature.returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, functionArguments=functionArgumentDeclarations(specialization.template), hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock=try strings.copy("entry"), matchBindings=none, genericTypeArgs=specialization.typeArgs, genericTypeParams=try specializationParameters(specialization), tryContextDepth=0, tracePushSymbol=tracePushSymbol, traceFunction=try strings.copy(traceFunction), traceFile=specialization.template.module.path, traceNamespaceHash=hash.string(symbol), traceGlobals=addrof traceGlobals, nextTraceSite=0)
+        state := LoweringState(reflection=reflection, output=addrof bodyOutput, entryAllocas=addrof entryAllocas, entryInitializers=addrof entryInitializers, entryValueInitializers=addrof entryValueInitializers, returnType=signature.returnType, nextValue=0, nextBlock=0, breakTarget="", continueTarget="", deferFrame=none, loopDeferBoundary=none, functionArguments=functionArgumentDeclarations(specialization.template), hasContext=hasContext, hasLocalContext=localContextId != 0, localContextId=localContextId, currentBlock="entry", matchBindings=none, genericTypeArgs=specialization.typeArgs, genericTypeParams=try specializationParameters(specialization), tryContextDepth=0, tracePushSymbol=tracePushSymbol, traceFunction=traceFunction, traceFile=specialization.template.module.path, traceNamespaceHash=traceNamespaceHash, traceGlobals=addrof traceGlobals, nextTraceSite=0)
         loopSlots := try newLoopSlotList()
         defer loopSlots.free()
         try emitForLoopIndexAllocas(addrof state, specialization.concreteBody, addrof loopSlots)
@@ -6352,42 +7383,34 @@ emitSpecializedFunction(out builder.Builder*, specialization nt.Specialization*,
             elif isThrowingType(signature.returnType):
                 lowered := try typeName(signature.returnType)
                 defer lowered.free()
-                try state.output.appendBorrowed("  ret ")
-                try state.output.appendCopy(lowered)
-                try state.output.appendBorrowed(" zeroinitializer\n")
+                if try usesThrowingStructOutPointer(signature.returnType):
+                    try state.output.appendBorrowed("  ret %type.error zeroinitializer\n")
+                else:
+                    try state.output.appendBorrowed("  ret ")
+                    try state.output.appendCopy(lowered)
+                    try state.output.appendBorrowed(" zeroinitializer\n")
+                ..
             else:
                 throw "specialized non-void function does not return a value"
             ..
         ..
-        entryAllocaText := try entryAllocas.build()
-        defer entryAllocaText.free()
-        entryInitializerText := try entryInitializers.build()
-        defer entryInitializerText.free()
-        entryValueInitializerText := try entryValueInitializers.build()
-        defer entryValueInitializerText.free()
-        bodyText := try bodyOutput.build()
-        defer bodyText.free()
-        try out.appendCopy(entryAllocaText)
-        try out.appendCopy(entryInitializerText)
-        try out.appendCopy(entryValueInitializerText)
-        try out.appendCopy(bodyText)
+        try out.appendOwned(try entryAllocas.build())
+        try out.appendOwned(try entryInitializers.build())
+        try out.appendOwned(try entryValueInitializers.build())
+        try out.appendOwned(try bodyOutput.build())
         try out.appendBorrowed("}\n")
     else:
         throw "specialized function has a non-function type"
     ..
-    traceGlobalsText := try traceGlobals.build()
-    defer traceGlobalsText.free()
-    try out.appendCopy(traceGlobalsText)
+    try out.appendOwned(try traceGlobals.build())
 ..
 
 emitSpecializedStruct(out builder.Builder*, specialization nt.Specialization*) !void:
     if specialization.concreteHeader == none:
         throw "structure specialization is missing its concrete header"
     ..
-    symbol := try specializationSymbol(specialization.template, specialization.typeArgs)
-    defer symbol.free()
     try out.appendBorrowed("%")
-    try out.appendCopy(symbol)
+    try out.appendOwned(try specializationSymbol(specialization.template, specialization.typeArgs))
     try out.appendBorrowed(" = type { ")
     for i := 0 to specialization.concreteHeader.fields.count():
         if i != 0:
@@ -6409,10 +7432,19 @@ emitStruct(out builder.Builder*, declaration dclr.Decl*) !void:
     if declaration == none:
         throw "structure has no linked declaration"
     ..
-    symbol := try typeIdentity(declaration)
-    defer symbol.free()
+    match declaration.kind as kind:
+    case dclr.DeclKind.Struct:
+        if kind.name == "prototype" && sameDeclarationIdentity(declaration, try coreRuntimeFunction("prototype")):
+            ret
+        ..
+    else:
+    ..
+    try emitStructLayout(out, declaration)
+..
+
+emitStructLayout(out builder.Builder*, declaration dclr.Decl*) !void:
     try out.appendBorrowed("%")
-    try out.appendCopy(symbol)
+    try out.appendOwned(try typeIdentity(declaration))
     try out.appendBorrowed(" = type { ")
     match declaration.kind as structure:
     case dclr.DeclKind.Struct:
@@ -6439,279 +7471,8 @@ emitStruct(out builder.Builder*, declaration dclr.Decl*) !void:
     try out.appendBorrowed(" }\n")
 ..
 
-ProtoLayoutPath(
-    declaration dclr.Decl*
-    parent ProtoLayoutPath*
-)
-
-protoPathContains(path ProtoLayoutPath*, declaration dclr.Decl*) bool:
-    if path == none:
-        ret false
-    ..
-    if sameDeclarationIdentity(path.declaration, declaration):
-        ret true
-    ..
-    ret protoPathContains(path.parent, declaration)
-..
-
-protoLayoutSeen(seen ls.List[dclr.Decl*]*, declaration dclr.Decl*) !bool:
-    for i := 0 to seen.count():
-        if sameDeclarationIdentity(try seen.get(i), declaration):
-            ret true
-        ..
-    ..
-    ret false
-..
-
-validateProtoStorage(prototype dclr.Decl*, path ProtoLayoutPath*, seen ls.List[dclr.Decl*]*, depth u64) !void:
-    if depth > 128:
-        throw "recursive protocol storage exceeds the layout depth limit"
-    ..
-    if protoPathContains(path, prototype):
-        throw "recursive proto storage has no finite inline size; store a pointer to the proto in the implementation instead"
-    ..
-    if try protoLayoutSeen(seen, prototype):
-        ret
-    ..
-    localPath := ProtoLayoutPath(declaration=prototype, parent=path)
-    try validateProtoImplementations(prototype.module, prototype, addrof localPath, seen, depth + 1)
-    for i := 0 to gl.importedFiles.count():
-        file := try gl.importedFiles.get(i)
-        if file.module != prototype.module:
-            try validateProtoImplementations(file.module, prototype, addrof localPath, seen, depth + 1)
-        ..
-    ..
-    try seen.pushRight(prototype)
-..
-
-validateProtoImplementations(module dclr.Module*, prototype dclr.Decl*, path ProtoLayoutPath*, seen ls.List[dclr.Decl*]*, depth u64) !void:
-    if module == none:
-        ret
-    ..
-    for i := 0 to module.decls.count():
-        implementation := try module.decls.get(i)
-        implements := false
-        for j := 0 to implementation.protoImplementations.count():
-            record := try implementation.protoImplementations.get(j)
-            if sameDeclarationIdentity(record.prototype, prototype):
-                implements = true
-                break
-            ..
-        ..
-        if implements:
-            try validateStorageDeclaration(implementation, path, seen, depth + 1)
-        ..
-    ..
-..
-
-validateStorageDeclaration(declaration dclr.Decl*, path ProtoLayoutPath*, seen ls.List[dclr.Decl*]*, depth u64) !void:
-    if depth > 128:
-        throw "recursive aggregate storage exceeds the layout depth limit"
-    ..
-    if protoPathContains(path, declaration):
-        throw "recursive by-value aggregate storage has no finite inline size"
-    ..
-    if try protoLayoutSeen(seen, declaration):
-        ret
-    ..
-    localPath := ProtoLayoutPath(declaration=declaration, parent=path)
-    match declaration.kind as kind:
-    case dclr.DeclKind.Struct:
-        if kind.typeParams.count() != 0:
-            ret
-        ..
-        for i := 0 to kind.fields.count():
-            field := try kind.fields.get(i)
-            match field.kind as fieldKind:
-            case dclr.DeclKind.Field:
-                try validateStorageType(fieldKind.type, addrof localPath, seen, depth + 1)
-            else:
-                continue
-            ..
-        ..
-    case dclr.DeclKind.Union:
-        for i := 0 to kind.variants.count():
-            variant := try kind.variants.get(i)
-            match variant.kind as variantKind:
-            case dclr.DeclKind.UnionVariant:
-                for j := 0 to variantKind.fields.count():
-                    field := try variantKind.fields.get(j)
-                    match field.kind as fieldKind:
-                    case dclr.DeclKind.Field:
-                        try validateStorageType(fieldKind.type, addrof localPath, seen, depth + 1)
-                    else:
-                        continue
-                    ..
-                ..
-            else:
-                continue
-            ..
-        ..
-    case dclr.DeclKind.UnionVariant:
-        for i := 0 to kind.fields.count():
-            field := try kind.fields.get(i)
-            match field.kind as fieldKind:
-            case dclr.DeclKind.Field:
-                try validateStorageType(fieldKind.type, addrof localPath, seen, depth + 1)
-            else:
-                continue
-            ..
-        ..
-    case dclr.DeclKind.Proto:
-        try validateProtoStorage(declaration, path, seen, depth + 1)
-    else:
-        ret
-    ..
-    try seen.pushRight(declaration)
-..
-
-validateStorageType(type nt.Type*, path ProtoLayoutPath*, seen ls.List[dclr.Decl*]*, depth u64) !void:
-    if depth > 128:
-        throw "recursive aggregate storage exceeds the layout depth limit"
-    ..
-    match type as value:
-    case nt.Type.Pointer:
-        ret
-    case nt.Type.Slice:
-        ret
-    case nt.Type.Function:
-        ret
-    case nt.Type.Owned:
-        try validateStorageType(value.ofType, path, seen, depth + 1)
-    case nt.Type.Throwing:
-        try validateStorageType(value.ofType, path, seen, depth + 1)
-    case nt.Type.Named:
-        if value.decl == none:
-            ret
-        ..
-        match value.decl.kind as declarationKind:
-        case dclr.DeclKind.Alias:
-            try validateStorageType(declarationKind.target, path, seen, depth + 1)
-        case dclr.DeclKind.Struct:
-            try validateStorageDeclaration(value.decl, path, seen, depth + 1)
-        case dclr.DeclKind.Union:
-            try validateStorageDeclaration(value.decl, path, seen, depth + 1)
-        case dclr.DeclKind.UnionVariant:
-            try validateStorageDeclaration(value.decl, path, seen, depth + 1)
-        case dclr.DeclKind.Proto:
-            try validateProtoStorage(value.decl, path, seen, depth + 1)
-        else:
-            ret
-        ..
-    case nt.Type.Templated:
-        header := try specializedStructHeader(type)
-        for i := 0 to header.fields.count():
-            field := nt.loadExpressionNode(try header.fields.get(i))
-            match addrof field as fieldValue:
-            case nt.Expr.VarDef:
-                try validateStorageType(fieldValue.type, path, seen, depth + 1)
-            else:
-                continue
-            ..
-        ..
-    else:
-        ret
-    ..
-..
-
-protoImplementationLayout(implementation dclr.Decl*, prototype dclr.Decl*, depth u64) !TypeLayout:
-    for i := 0 to implementation.protoImplementations.count():
-        record := try implementation.protoImplementations.get(i)
-        if not sameDeclarationIdentity(record.prototype, prototype):
-            continue
-        ..
-        match implementation.kind as kind:
-        case dclr.DeclKind.Struct:
-            if kind.typeParams.count() != 0:
-                continue
-            ..
-            ret try layoutFields(kind.fields, depth + 1)
-        case dclr.DeclKind.Union:
-            payload := try unionPayloadLayout(implementation, depth + 1)
-            alignment := payload.alignment
-            if alignment < 4:
-                alignment = 4
-            ..
-            offset := alignOffset(4, payload.alignment) + payload.size
-            ret TypeLayout(size=alignOffset(offset, alignment), alignment=alignment)
-        else:
-            continue
-        ..
-    ..
-    ret TypeLayout(size=0, alignment=1)
-..
-
-scanProtoImplementations(module dclr.Module*, prototype dclr.Decl*, maximum u64*, maximumAlignment u64*, depth u64) !void:
-    if module == none:
-        ret
-    ..
-    for i := 0 to module.decls.count():
-        implementation := try module.decls.get(i)
-        layout := try protoImplementationLayout(implementation, prototype, depth + 1)
-        unsafe:
-            currentMaximum u64 = *maximum
-            if layout.size > currentMaximum:
-                *maximum = layout.size
-            ..
-            currentAlignment u64 = *maximumAlignment
-            if layout.alignment > currentAlignment:
-                *maximumAlignment = layout.alignment
-            ..
-        ..
-    ..
-..
-
-protoPayloadSize(prototype dclr.Decl*, depth u64) !u64:
-    if depth > 64:
-        throw "recursive protocol payload has no finite inline layout"
-    ..
-    gl.lockProtoPayloadSizes.lock()
-    for i := 0 to gl.protoPayloadSizes.count():
-        cached := try gl.protoPayloadSizes.get(i)
-        if sameDeclarationIdentity(cached.prototype, prototype):
-            size := cached.size
-            gl.lockProtoPayloadSizes.unlock()
-            ret size
-        ..
-    ..
-    gl.lockProtoPayloadSizes.unlock()
-    emptyPath := ProtoLayoutPath(declaration=none, parent=none)
-    seen := try ls.new[dclr.Decl*](ctx.alloc, none)
-    defer seen.free()
-    try validateProtoStorage(prototype, addrof emptyPath, addrof seen, depth + 1)
-    maximum u64 = 8
-    maximumAlignment u64 = 8
-    try scanProtoImplementations(prototype.module, prototype, addrof maximum, addrof maximumAlignment, depth + 1)
-    for i := 0 to gl.importedFiles.count():
-        file := try gl.importedFiles.get(i)
-        if file.module != prototype.module:
-            try scanProtoImplementations(file.module, prototype, addrof maximum, addrof maximumAlignment, depth + 1)
-        ..
-    ..
-    gl.lockProtoPayloadSizes.lock()
-    defer gl.lockProtoPayloadSizes.unlock()
-    for i := 0 to gl.protoPayloadSizes.count():
-        cached := try gl.protoPayloadSizes.get(i)
-        if sameDeclarationIdentity(cached.prototype, prototype):
-            ret cached.size
-        ..
-    ..
-    try gl.protoPayloadSizes.pushRight(gl.ProtoPayloadSize(prototype=prototype, size=maximum, alignment=maximumAlignment))
-    ret maximum
-..
-
-emitProtoDefinition(out builder.Builder*, declaration dclr.Decl*) !void:
-    symbol := try typeIdentity(declaration)
-    defer symbol.free()
-    payloadSize := try protoPayloadSize(declaration, 0)
-    payloadSizeText := try strconv.formatUint(payloadSize)
-    defer payloadSizeText.free()
-    try out.appendBorrowed("%")
-    try out.appendCopy(symbol)
-    try out.appendBorrowed(" = type { ptr, ptr, i1, [0 x i128], [")
-    try out.appendCopy(payloadSizeText)
-    try out.appendBorrowed(" x i8] }\n")
-..
+# The prefix contains cleanup followed by the canonical borrowed table.
+const PROTO_VTABLE_PREFIX_SLOTS u64 = 2
 
 protoVTableSymbol(implementation dclr.Decl*, prototype dclr.Decl*) !$str:
     implementationName := try symbolName(implementation)
@@ -6725,6 +7486,162 @@ protoVTableSymbol(implementation dclr.Decl*, prototype dclr.Decl*) !$str:
     ret try strings.concat(joined, prototypeName)
 ..
 
+ownedProtoVTableSymbol(implementation dclr.Decl*, prototype dclr.Decl*) !$str:
+    borrowed := try protoVTableSymbol(implementation, prototype)
+    defer borrowed.free()
+    ret try strings.concat(borrowed, ".owned")
+..
+
+emitProtoDropThunk(out builder.Builder*, implementation dclr.Decl*, tableSymbol str) !void:
+    release := try coreRuntimeFunction("freePrototypeBox")
+    try out.appendBorrowed("define weak_odr void @")
+    try out.appendCopy(tableSymbol)
+    try out.appendBorrowed(".drop(ptr %ctx.in, ptr %implementation) {\nentry:\n")
+    destructor := implementation.defaultDestructorDecl
+    match implementation.kind as implementationKind:
+    case dclr.DeclKind.Proto:
+        destructor = try coreRuntimeFunction("prototype.free")
+    else:
+    ..
+    if destructor != none:
+        try out.appendBorrowed("  call void @")
+        try out.appendOwned(try declarationLinkName(destructor))
+        try out.appendBorrowed("(")
+        if not (try declarationNoContext(destructor)):
+            try out.appendBorrowed("ptr %ctx.in, ")
+        ..
+        try out.appendBorrowed("ptr %implementation)\n")
+    elif nt.hasBoxedPrototypeField(implementation.declType, 0):
+        state LoweringState
+        state.output = out
+        state.hasContext = true
+        try emitDestructorAt(addrof state, implementation.declType, "%implementation")
+    ..
+    try out.appendBorrowed("  call void @")
+    try out.appendOwned(try declarationLinkName(release))
+    try out.appendBorrowed("(ptr %ctx.in, ptr %implementation)\n  ret void\n}\n")
+..
+
+protoAdapterSymbol(source dclr.Decl*, target dclr.Decl*, methodIndex u64) !$str:
+    sourceName := try symbolName(source)
+    defer sourceName.free()
+    targetName := try symbolName(target)
+    defer targetName.free()
+    index := try strconv.formatUint(methodIndex)
+    defer index.free()
+    prefix := try strings.concat("magma.proto.adapter.", sourceName)
+    defer prefix.free()
+    withTarget := try strings.concat(prefix, ".")
+    defer withTarget.free()
+    withMethod := try strings.concat(withTarget, targetName)
+    defer withMethod.free()
+    withIndex := try strings.concat(withMethod, ".")
+    defer withIndex.free()
+    ret try strings.concat(withIndex, index)
+..
+
+emitProtoAdapterThunk(out builder.Builder*, source dclr.Decl*, target dclr.Decl*, targetMethod dclr.Decl*, sourceMethod dclr.Decl*) !void:
+    sourceKind := source.kind
+    targetKind := targetMethod.kind
+    match sourceKind as sourceProto:
+    case dclr.DeclKind.Proto:
+        match targetKind as method:
+        case dclr.DeclKind.Function:
+            sourceType := try typeName(source.declType)
+            defer sourceType.free()
+            outPointerResult := try usesThrowingStructOutPointer(method.returnType)
+            resultType := try functionReturnType(method.returnType)
+            defer resultType.free()
+            sourceCount := PROTO_VTABLE_PREFIX_SLOTS + sourceProto.methods.count()
+            sourceCountText := try strconv.formatUint(sourceCount)
+            defer sourceCountText.free()
+            sourceIndex := try strconv.formatUint(PROTO_VTABLE_PREFIX_SLOTS + sourceMethod.protoMethodIndex)
+            defer sourceIndex.free()
+            noContext := targetMethod.methodNoContext
+            try out.appendBorrowed("define ")
+            try out.appendCopy(resultType)
+            try out.appendBorrowed(" @")
+            try out.appendOwned(try protoAdapterSymbol(source, target, targetMethod.protoMethodIndex))
+            try out.appendBorrowed("(")
+            hasArg := false
+            if outPointerResult:
+                try out.appendBorrowed("ptr %result.out")
+                hasArg = true
+            ..
+            if not noContext:
+                if hasArg: try out.appendBorrowed(", ") ..
+                try out.appendBorrowed("ptr %ctx.in")
+                hasArg = true
+            ..
+            if hasArg: try out.appendBorrowed(", ") ..
+            try out.appendBorrowed("ptr %this")
+            for i := 0 to method.args.count():
+                argument := try method.args.get(i)
+                match argument.kind as argumentKind:
+                case dclr.DeclKind.Argument:
+                    try out.appendBorrowed(", ")
+                    try out.appendOwned(try typeName(argumentKind.type))
+                    try out.appendBorrowed(" %arg")
+                    try out.appendUint(i)
+                else:
+                    throw "composed prototype method argument is not an argument"
+                ..
+            ..
+            try out.appendBorrowed(") {\nentry:\n  %source.value = load ")
+            try out.appendCopy(sourceType)
+            try out.appendBorrowed(", ptr %this\n  %source.table = extractvalue ")
+            try out.appendCopy(sourceType)
+            try out.appendBorrowed(" %source.value, 0\n  %source.slot = getelementptr [")
+            try out.appendCopy(sourceCountText)
+            try out.appendBorrowed(" x ptr], ptr %source.table, i32 0, i32 ")
+            try out.appendCopy(sourceIndex)
+            try out.appendBorrowed("\n  %source.fn = load ptr, ptr %source.slot\n  %source.data = extractvalue ")
+            try out.appendCopy(sourceType)
+            try out.appendBorrowed(" %source.value, 1\n  ")
+            isVoid := strings.compare(resultType, "void")
+            if not isVoid: try out.appendBorrowed("%result = ") ..
+            try out.appendBorrowed("call ")
+            try out.appendCopy(resultType)
+            try out.appendBorrowed(" %source.fn(")
+            callHasArg := false
+            if outPointerResult:
+                try out.appendBorrowed("ptr %result.out")
+                callHasArg = true
+            ..
+            if not sourceMethod.methodNoContext:
+                if callHasArg: try out.appendBorrowed(", ") ..
+                try out.appendBorrowed("ptr %ctx.in")
+                callHasArg = true
+            ..
+            if callHasArg: try out.appendBorrowed(", ") ..
+            try out.appendBorrowed("ptr %source.data")
+            for i := 0 to method.args.count():
+                argument := try method.args.get(i)
+                match argument.kind as argumentKind:
+                case dclr.DeclKind.Argument:
+                    try out.appendBorrowed(", ")
+                    try out.appendOwned(try typeName(argumentKind.type))
+                    try out.appendBorrowed(" %arg")
+                    try out.appendUint(i)
+                else:
+                    throw "composed prototype method argument is not an argument"
+                ..
+            ..
+            try out.appendBorrowed(")\n  ret ")
+            if isVoid:
+                try out.appendBorrowed("void\n}\n")
+            else:
+                try out.appendCopy(resultType)
+                try out.appendBorrowed(" %result\n}\n")
+            ..
+        else:
+            throw "composed prototype target method is not a function"
+        ..
+    else:
+        throw "composed prototype source is not a prototype"
+    ..
+..
+
 checkedImplementationMethods(implementation dclr.Decl*, prototype dclr.Decl*) !dclr.DeclArray:
     for i := 0 to implementation.protoImplementations.count():
         record := try implementation.protoImplementations.get(i)
@@ -6735,48 +7652,66 @@ checkedImplementationMethods(implementation dclr.Decl*, prototype dclr.Decl*) !d
     throw "checked prototype implementation method mapping is missing"
 ..
 
-emitImplementationVTable(out builder.Builder*, implementation dclr.Decl*, prototype dclr.Decl*, definition bool) !void:
+emitImplementationVTable(out builder.Builder*, implementation dclr.Decl*, prototype dclr.Decl*, definition bool, owned bool) !void:
     prototypeKind := prototype.kind
     match prototypeKind as methods:
     case dclr.DeclKind.Proto:
         methodCount := methods.methods.count()
-        tableCount := methodCount
-        if tableCount == 0:
-            tableCount = 1
-        ..
+        tableCount := PROTO_VTABLE_PREFIX_SLOTS + methodCount
         count := try strconv.formatUint(tableCount)
         defer count.free()
-        table := try protoVTableSymbol(implementation, prototype)
-        defer table.free()
+        tableSymbol str
+        if owned:
+            tableSymbol = try ownedProtoVTableSymbol(implementation, prototype)
+        else:
+            tableSymbol = try protoVTableSymbol(implementation, prototype)
+        ..
+        defer tableSymbol.free()
         try out.appendBorrowed("@")
-        try out.appendCopy(table)
+        try out.appendCopy(tableSymbol)
         if definition:
             concreteMethods := try checkedImplementationMethods(implementation, prototype)
-            try out.appendBorrowed(" = weak_odr constant [")
+            try out.appendBorrowed(" = weak_odr ")
+            if gl.DLL_OUTPUT && not platform.isWindows():
+                try out.appendBorrowed("hidden ")
+            ..
+            try out.appendBorrowed("constant [")
             try out.appendCopy(count)
             try out.appendBorrowed(" x ptr] [")
-            if methodCount == 0:
-                try out.appendBorrowed("ptr null")
+            if owned:
+                try out.appendBorrowed("ptr @")
+                try out.appendCopy(tableSymbol)
+                try out.appendBorrowed(".drop")
             else:
-                for i := 0 to methodCount:
-                    required := try methods.methods.get(i)
-                    requiredKind := required.kind
-                    match requiredKind as requiredMethod:
-                    case dclr.DeclKind.Function:
-                        concreteMethod := try concreteMethods.get(i)
-                        linkName := try declarationLinkName(concreteMethod)
-                        defer linkName.free()
-                        if i != 0:
-                            try out.appendBorrowed(", ")
-                        ..
-                        try out.appendBorrowed("ptr @")
-                        try out.appendCopy(linkName)
+                try out.appendBorrowed("ptr null")
+            ..
+            try out.appendBorrowed(", ptr @")
+            try out.appendOwned(try protoVTableSymbol(implementation, prototype))
+            for i := 0 to methodCount:
+                required := try methods.methods.get(i)
+                requiredKind := required.kind
+                match requiredKind as requiredMethod:
+                case dclr.DeclKind.Function:
+                    concreteMethod := try concreteMethods.get(i)
+                    linkName str
+                    match implementation.kind as implementationKind:
+                    case dclr.DeclKind.Proto:
+                        linkName = try protoAdapterSymbol(implementation, prototype, i)
                     else:
-                        throw "protocol vtable method is not a function"
+                        linkName = try declarationLinkName(concreteMethod)
                     ..
+                    defer linkName.free()
+                    try out.appendBorrowed(", ")
+                    try out.appendBorrowed("ptr @")
+                    try out.appendCopy(linkName)
+                else:
+                    throw "protocol vtable method is not a function"
                 ..
             ..
             try out.appendBorrowed("]\n")
+            if owned:
+                try emitProtoDropThunk(out, implementation, tableSymbol)
+            ..
         else:
             try out.appendBorrowed(" = external constant [")
             try out.appendCopy(count)
@@ -6804,13 +7739,37 @@ emitVTablesForImplementations(out builder.Builder*, file fctx.FileCtx*, imported
                 continue
             ..
             implements = kind.implements
+        case dclr.DeclKind.Proto:
+            if imported && not implementation.isPublic:
+                continue
+            ..
+            implements = kind.implements
         else:
             continue
         ..
         for j := 0 to implements.count():
             prototypeType := try implements.get(j)
             prototype := try structDeclaration(prototypeType)
-            emitImplementationVTable(out, implementation, prototype, not imported)
+            try emitImplementationVTable(out, implementation, prototype, not imported, false)
+            try emitImplementationVTable(out, implementation, prototype, not imported, true)
+            if not imported:
+                match implementation.kind as implementationKind:
+                case dclr.DeclKind.Proto:
+                    match prototype.kind as prototypeKind:
+                    case dclr.DeclKind.Proto:
+                        sourceMethods := try checkedImplementationMethods(implementation, prototype)
+                        for methodIndex := 0 to sourceMethods.count():
+                            sourceMethod := try sourceMethods.get(methodIndex)
+                            targetMethod := try prototypeKind.methods.get(methodIndex)
+                            try emitProtoAdapterThunk(out, implementation, prototype, targetMethod, sourceMethod)
+                        ..
+                    else:
+                        throw "prototype composition target is not a prototype"
+                    ..
+                else:
+                    implementation = implementation
+                ..
+            ..
         ..
     ..
 ..
@@ -6843,7 +7802,7 @@ typeDefinitionAlreadyEmitted(file fctx.FileCtx*, declaration dclr.Decl*) !bool:
     ret false
 ..
 
-emitReferencedType(out builder.Builder*, file fctx.FileCtx*, type nt.Type*, seen ls.List[dclr.Decl*]*, seenSpecializations ls.List[str]*) !void:
+emitReferencedType(out builder.Builder*, file fctx.FileCtx*, type nt.Type*, seen ls.List[dclr.Decl*]*, seenSpecializations hm.HashMap[bool]*) !void:
     if type == none:
         throw "missing checked type in referenced-type traversal"
     ..
@@ -6888,9 +7847,6 @@ emitReferencedType(out builder.Builder*, file fctx.FileCtx*, type nt.Type*, seen
                 try emitStruct(out, declaration)
             ..
         case dclr.DeclKind.Proto:
-            if not (try typeDefinitionAlreadyEmitted(file, declaration)):
-                try emitProtoDefinition(out, declaration)
-            ..
             for i := 0 to kind.methods.count():
                 method := try kind.methods.get(i)
                 match method.kind as methodKind:
@@ -6950,53 +7906,29 @@ emitReferencedType(out builder.Builder*, file fctx.FileCtx*, type nt.Type*, seen
         ..
     case nt.Type.Templated:
         template := try structDeclaration(value.owner)
-        for i := 0 to value.args.count():
-            argumentName := try typeName(try value.args.get(i))
-            defer argumentName.free()
-        ..
-        targetSymbol := try specializationSymbol(template, value.args)
-        defer targetSymbol.free()
-        alreadySeen := false
-        for i := 0 to seenSpecializations.count():
-            if strings.compare(try seenSpecializations.get(i), targetSymbol):
-                alreadySeen = true
-                break
-            ..
-        ..
-        if alreadySeen:
+        key := try structSpecializationKey(template, value.args)
+        defer key.free()
+        if seenSpecializations.contains(key):
             ret
         ..
-        try seenSpecializations.pushRight(try strings.copy(targetSymbol))
-        provider := try gl.files.get(template.module.path)
-        found := false
-        for i := 0 to provider.specializations.count():
-            specialization := try provider.specializations.get(i)
-            if specialization.isFunction || specialization.template != template:
-                continue
-            ..
-            candidateSymbol := try specializationSymbol(template, specialization.typeArgs)
-            defer candidateSymbol.free()
-            if not strings.compare(candidateSymbol, targetSymbol):
-                continue
-            ..
-            if strings.compare(template.module.path, file.path) == false:
-                try emitSpecializedStruct(out, specialization)
-            ..
-            for specializedFieldIndex := 0 to specialization.concreteHeader.fields.count():
-                fieldNode := nt.loadExpressionNode(try specialization.concreteHeader.fields.get(specializedFieldIndex))
-                match addrof fieldNode as field:
-                case nt.Expr.VarDef:
-                    try emitReferencedType(out, file, field.type, seen, seenSpecializations)
-                else:
-                    throw "specialized structure contains a non-field"
-                ..
-            ..
-            found = true
-            break
+        try seenSpecializations.setBorrowed(key, true)
+        specialization := try findStructSpecialization(template, key)
+        if specialization == none:
+            symbol := try specializationSymbol(template, value.args)
+            defer symbol.free()
+            throw try strings.concat("referenced generic structure has no checked specialization: ", symbol)
         ..
-        if not found:
-            message := try strings.concat("referenced generic structure has no checked specialization: ", targetSymbol)
-            throw move message
+        if not strings.compare(template.module.path, file.path):
+            try emitSpecializedStruct(out, specialization)
+        ..
+        for specializedFieldIndex := 0 to specialization.concreteHeader.fields.count():
+            fieldNode := nt.loadExpressionNode(try specialization.concreteHeader.fields.get(specializedFieldIndex))
+            match addrof fieldNode as field:
+            case nt.Expr.VarDef:
+                try emitReferencedType(out, file, field.type, seen, seenSpecializations)
+            else:
+                throw "specialized structure contains a non-field"
+            ..
         ..
     else:
         ret
@@ -7012,7 +7944,7 @@ headerIsTemplated(header nt.Header*) bool:
     ..
 ..
 
-emitReferencedTypesFromModule(out builder.Builder*, requestingFile fctx.FileCtx*, sourceFile fctx.FileCtx*, publicOnly bool, seen ls.List[dclr.Decl*]*, seenSpecializations ls.List[str]*) !void:
+emitReferencedTypesFromModule(out builder.Builder*, requestingFile fctx.FileCtx*, sourceFile fctx.FileCtx*, publicOnly bool, seen ls.List[dclr.Decl*]*, seenSpecializations hm.HashMap[bool]*) !void:
     for i := 0 to sourceFile.astRoot.statements.count():
         statement := nt.loadGlobalStatementNode(try sourceFile.astRoot.statements.get(i))
         declaration dclr.Decl* = none
@@ -7097,7 +8029,7 @@ emitReferencedTypesFromModule(out builder.Builder*, requestingFile fctx.FileCtx*
     ..
 ..
 
-emitGlobal(out builder.Builder*, declaration dclr.Decl*, variableType nt.Type*, initializerExpr nt.Expr*, isGlobal bool, isConst bool) !void:
+emitGlobal(out builder.Builder*, reflection ReflectionEmission*, declaration dclr.Decl*, variableType nt.Type*, initializerExpr nt.Expr*, isGlobal bool, isConst bool) !void:
     # Every module-level variable has storage. The source modifier controls
     # mutability/visibility semantics, not whether a declaration has an LLVM
     # address.
@@ -7116,7 +8048,14 @@ emitGlobal(out builder.Builder*, declaration dclr.Decl*, variableType nt.Type*, 
     defer loweredType.free()
     try out.appendBorrowed("@")
     try out.appendCopy(symbol)
-    if isConst:
+    if gl.DLL_OUTPUT && not platform.isWindows():
+        try out.appendBorrowed(" = hidden ")
+        if isConst:
+            try out.appendBorrowed("constant ")
+        else:
+            try out.appendBorrowed("global ")
+        ..
+    elif isConst:
         try out.appendBorrowed(" = constant ")
     else:
         try out.appendBorrowed(" = global ")
@@ -7136,13 +8075,9 @@ emitGlobal(out builder.Builder*, declaration dclr.Decl*, variableType nt.Type*, 
                 if not declarationKind.isConst || declarationKind.initializer == none:
                     throw "global name initializer is not a constant variable"
                 ..
-                constant := try emitConstantExpression(declarationKind.initializer)
-                defer constant.free()
-                try out.appendCopy(constant)
+                try out.appendOwned(try emitConstantExpression(reflection, declarationKind.initializer))
             case dclr.DeclKind.EnumVariant:
-                value := try enumVariantValue(initialValue.decl)
-                defer value.free()
-                try out.appendCopy(value)
+                try out.appendOwned(try enumVariantValue(reflection, initialValue.decl))
             else:
                 throw "global name initializer is not an enum constant"
             ..
@@ -7159,40 +8094,34 @@ emitGlobal(out builder.Builder*, declaration dclr.Decl*, variableType nt.Type*, 
                     try out.appendBorrowed("0")
                 ..
             case nt.Literal.String:
-                constant := try stringConstantValue(literal.value)
-                defer constant.free()
-                try out.appendCopy(constant)
+                try out.appendOwned(try stringConstantValue(literal.value))
             case nt.Literal.Char8:
                 if literal.value.countBytes() != 1:
                     throw "invalid 8-bit global character literal"
                 ..
-                character := try strconv.formatUint(cast.u8to64(strings.byteAt(literal.value, 0)))
-                defer character.free()
-                try out.appendCopy(character)
+                character := cast.u8to64(strings.byteAt(literal.value, 0))
+                try out.appendUint(character)
             case nt.Literal.Char32:
                 input u8[] = slices.fromPtr(strings.toPtr(literal.value), literal.value.countBytes())
                 codepoint := try utf8.decode(input)
-                character := try strconv.formatUint(cast.u32to64(codepoint.value))
-                defer character.free()
-                try out.appendCopy(character)
+                character := cast.u32to64(codepoint.value)
+                try out.appendUint(character)
             case nt.Literal.None:
                 try out.appendBorrowed("null")
             else:
                 throw "global literal initializer is not supported by LLVM lowering"
             ..
+        case nt.Expr.TypeInfo:
+            try out.appendOwned(try emitConstantExpression(reflection, initializerExpr))
         case nt.Expr.Sizeof:
-            constant := try emitConstantExpression(initializerExpr)
-            defer constant.free()
-            try out.appendCopy(constant)
+            try out.appendOwned(try emitConstantExpression(reflection, initializerExpr))
         case nt.Expr.CompilerKnown:
-            constant := try emitConstantExpression(initializerExpr)
-            defer constant.free()
-            try out.appendCopy(constant)
+            try out.appendOwned(try emitConstantExpression(reflection, initializerExpr))
         case nt.Expr.Array:
             if initialValue.length == none:
                 throw "global array initializer must have a fixed length"
             ..
-            length := try emitConstantExpression(initialValue.length)
+            length := try emitConstantExpression(reflection, initialValue.length)
             defer length.free()
             elementType := try typeName(initialValue.type)
             defer elementType.free()
@@ -7218,18 +8147,18 @@ emitGlobal(out builder.Builder*, declaration dclr.Decl*, variableType nt.Type*, 
             if initialValue.callKind != nt.CallKind.StructConstructor:
                 throw "global direct initializer is not a checked struct constructor"
             ..
-            try emitGlobalStructValue(out, initialValue.decl, initialValue.args)
+            try emitGlobalStructValue(out, reflection, initialValue.decl, initialValue.args)
         case nt.Expr.IndirectCall:
             if initialValue.callKind == nt.CallKind.ArrayConstructor:
                 ownerNode := nt.loadExpressionNode(initialValue.owner)
                 match addrof ownerNode as array:
                 case nt.Expr.Array:
-                    try emitGlobalArrayValue(out, symbol, array, initialValue.args)
+                    try emitGlobalArrayValue(out, reflection, symbol, array, initialValue.args)
                 else:
                     throw "checked array constructor has no array expression"
                 ..
             elif initialValue.callKind == nt.CallKind.StructConstructor && initialValue.target != none:
-                try emitGlobalStructValue(out, initialValue.target, initialValue.args)
+                try emitGlobalStructValue(out, reflection, initialValue.target, initialValue.args)
             else:
                 throw "global initializer has no checked constructor classification"
             ..
@@ -7237,7 +8166,7 @@ emitGlobal(out builder.Builder*, declaration dclr.Decl*, variableType nt.Type*, 
             if initialValue.callKind != nt.CallKind.StructConstructor || initialValue.target == none:
                 throw "global templated initializer has no checked struct constructor"
             ..
-            try emitGlobalStructValue(out, initialValue.target, initialValue.args)
+            try emitGlobalStructValue(out, reflection, initialValue.target, initialValue.args)
         else:
             throw "global initializer must be a supported LLVM constant"
         ..
@@ -7246,12 +8175,10 @@ emitGlobal(out builder.Builder*, declaration dclr.Decl*, variableType nt.Type*, 
 ..
 
 appendExternalGlobal(out builder.Builder*, declaration dclr.Decl*, variableType nt.Type*, isConst bool) !void:
-    symbol := try symbolName(declaration)
-    defer symbol.free()
     loweredType := try typeName(variableType)
     defer loweredType.free()
     try out.appendBorrowed("@")
-    try out.appendCopy(symbol)
+    try out.appendOwned(try symbolName(declaration))
     if isConst:
         try out.appendBorrowed(" = external constant ")
     else:
@@ -7274,7 +8201,7 @@ collectImportPaths(file fctx.FileCtx*, paths ls.List[str]*) !void:
         if seen:
             continue
         ..
-        try paths.pushRight(try strings.copy(importPath))
+        try paths.pushRight(importPath)
         dependency := try gl.files.get(importPath)
         try collectImportPaths(dependency, paths)
     ..
@@ -7286,11 +8213,11 @@ appendImportedDeclarations(out builder.Builder*, file fctx.FileCtx*) !void:
     # them; direct imports are emitted by the ordinary declaration pass below.
     seenTypes := try ls.new[dclr.Decl*](ctx.alloc, none)
     defer seenTypes.free()
-    seenSpecializations := try ls.new[str](ctx.alloc, none)
+    seenSpecializations := try hm.new[bool](8, none)
     defer seenSpecializations.free()
     importPaths := try ls.new[str](ctx.alloc, none)
     defer importPaths.free()
-    try importPaths.pushRight(try strings.copy(file.path))
+    try importPaths.pushRight(file.path)
     try collectImportPaths(file, addrof importPaths)
     try emitReferencedTypesFromModule(out, file, file, false, addrof seenTypes, addrof seenSpecializations)
     # Emit every direct import's named layouts before any imported signature.
@@ -7309,11 +8236,6 @@ appendImportedDeclarations(out builder.Builder*, file fctx.FileCtx*) !void:
                     case nt.HeaderKind.Templated:
                         continue
                     ..
-                ..
-            case nt.GlobalStmt.Proto:
-                if importedType.isPublic:
-                    declaration := try directDependency.module.getDecl(importedType.id)
-                    try emitProtoDefinition(out, declaration)
                 ..
             case nt.GlobalStmt.Union:
                 if importedType.isPublic:
@@ -7460,18 +8382,11 @@ appendImportedDeclarations(out builder.Builder*, file fctx.FileCtx*) !void:
         for specializationIndex := 0 to dependency.specializations.count():
             specialization := try dependency.specializations.get(specializationIndex)
             if specialization.isFunction == false && specialization.template.isPublic:
-                symbol := try specializationSymbol(specialization.template, specialization.typeArgs)
-                defer symbol.free()
-                alreadyEmitted := false
-                for seenIndex := 0 to seenSpecializations.count():
-                    if strings.compare(try seenSpecializations.get(seenIndex), symbol):
-                        alreadyEmitted = true
-                        break
-                    ..
-                ..
-                if not alreadyEmitted:
+                key := try structSpecializationKey(specialization.template, specialization.typeArgs)
+                defer key.free()
+                if not seenSpecializations.contains(key):
                     try emitSpecializedStruct(out, specialization)
-                    try seenSpecializations.pushRight(try strings.copy(symbol))
+                    try seenSpecializations.setBorrowed(key, true)
                 ..
             ..
         ..
@@ -7557,10 +8472,8 @@ appendWindowsArgumentsHelper(out builder.Builder*) !void:
 
 appendUncaughtReporterCall(out builder.Builder*, file fctx.FileCtx*, errorValue str) !void:
     reporter := try dependencyFunction(file, "error_report", "printUncaught")
-    symbol := try declarationLinkName(reporter)
-    defer symbol.free()
     try out.appendBorrowed("  call void @")
-    try out.appendCopy(symbol)
+    try out.appendOwned(try declarationLinkName(reporter))
     try out.appendBorrowed("(")
     try out.appendCopy(errorValue)
     try out.appendBorrowed(")\n")
@@ -7609,10 +8522,11 @@ appendMainEntryPoint(out builder.Builder*, file fctx.FileCtx*, entry dclr.Decl*)
     else:
         throw "default context initializer is not a function"
     ..
-    initializerResult := try typeName(initializerReturn)
+    initializerResult := try functionReturnType(initializerReturn)
     defer initializerResult.free()
     contextType := try typeName(try throwingValueType(initializerReturn))
     defer contextType.free()
+    initializerOutPointer := try usesThrowingStructOutPointer(initializerReturn)
     initializerSymbol := try declarationLinkName(initializer)
     defer initializerSymbol.free()
     entrySymbol := try declarationLinkName(entry)
@@ -7622,26 +8536,64 @@ appendMainEntryPoint(out builder.Builder*, file fctx.FileCtx*, entry dclr.Decl*)
     defer entryResult.free()
 
     if windowsTarget:
-        try out.appendBorrowed("define i32 @wmain(i32 %argc, ptr %argv) {\nentry:\n  %console.utf8 = call i32 @SetConsoleOutputCP(i32 65001)\n  %ctx.init = call ")
+        try out.appendBorrowed("define i32 @wmain(i32 %argc, ptr %argv) {\nentry:\n  %console.utf8 = call i32 @SetConsoleOutputCP(i32 65001)\n")
     else:
-        try out.appendBorrowed("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  %ctx.init = call ")
+        try out.appendBorrowed("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n")
     ..
+    if initializerOutPointer:
+        try out.appendBorrowed("  %ctx.value.out = alloca ")
+        try out.appendCopy(contextType)
+        try out.appendBorrowed("\n  store ")
+        try out.appendCopy(contextType)
+        try out.appendBorrowed(" zeroinitializer, ptr %ctx.value.out\n")
+    ..
+    try out.appendBorrowed("  %ctx.init = call ")
     try out.appendCopy(initializerResult)
     try out.appendBorrowed(" @")
     try out.appendCopy(initializerSymbol)
-    try out.appendBorrowed("()\n")
+    try out.appendBorrowed("(")
+    if initializerOutPointer:
+        try out.appendBorrowed("ptr %ctx.value.out")
+    ..
+    try out.appendBorrowed(")\n")
     if not gl.naked:
-        try out.appendBorrowed("  %ctx.error = extractvalue ")
-        try out.appendCopy(initializerResult)
-        try out.appendBorrowed(" %ctx.init, 0\n  %ctx.code = extractvalue %type.error %ctx.error, 1\n  %ctx.failed = icmp ne i32 %ctx.code, 0\n  br i1 %ctx.failed, label %ctx.failed.block, label %ctx.ready\nctx.failed.block:\n")
-        try appendUncaughtReporterCall(out, file, "%type.error %ctx.error")
+        if initializerOutPointer:
+            try out.appendBorrowed("  %ctx.code = extractvalue %type.error %ctx.init, 1\n")
+        else:
+            try out.appendBorrowed("  %ctx.error = extractvalue ")
+            try out.appendCopy(initializerResult)
+            try out.appendBorrowed(" %ctx.init, 0\n  %ctx.code = extractvalue %type.error %ctx.error, 1\n")
+        ..
+        try out.appendBorrowed("  %ctx.failed = icmp ne i32 %ctx.code, 0\n  br i1 %ctx.failed, label %ctx.failed.block, label %ctx.ready\nctx.failed.block:\n")
+        if initializerOutPointer:
+            try appendUncaughtReporterCall(out, file, "%type.error %ctx.init")
+        else:
+            try appendUncaughtReporterCall(out, file, "%type.error %ctx.error")
+        ..
         try out.appendBorrowed("  ret i32 %ctx.code\nctx.ready:\n")
     ..
-    try out.appendBorrowed("  %ctx.value = extractvalue ")
-    try out.appendCopy(initializerResult)
-    try out.appendBorrowed(" %ctx.init, 1\n  store ")
+    if initializerOutPointer:
+        try out.appendBorrowed("  %ctx.value = load ")
+        try out.appendCopy(contextType)
+        try out.appendBorrowed(", ptr %ctx.value.out\n")
+    else:
+        try out.appendBorrowed("  %ctx.value = extractvalue ")
+        try out.appendCopy(initializerResult)
+        try out.appendBorrowed(" %ctx.init, 1\n")
+    ..
+    try out.appendBorrowed("  store ")
     try out.appendCopy(contextType)
     try out.appendBorrowed(" %ctx.value, ptr @magma.context.root\n")
+    if gl.MODDING_FEATURE && not gl.naked:
+        runtimeInitializer := try dependencyFunction(file, "modding_runtime", "initialize")
+        try out.appendBorrowed("  call void @")
+        try out.appendOwned(try declarationLinkName(runtimeInitializer))
+        try out.appendBorrowed("(")
+        if not (try declarationNoContext(runtimeInitializer)):
+            try out.appendBorrowed("ptr @magma.context.root")
+        ..
+        try out.appendBorrowed(")\n")
+    ..
     if entryArgs.count() == 1:
         try out.appendBorrowed("  %magma.args.buffer = alloca %type.str, i32 %argc\n  %magma.args.buffer.end = getelementptr %type.str, ptr %magma.args.buffer, i32 %argc\n  %magma.args.buffer.start.int = ptrtoint ptr %magma.args.buffer to i64\n  %magma.args.buffer.end.int = ptrtoint ptr %magma.args.buffer.end to i64\n  %magma.args.buffer.bytes = sub i64 %magma.args.buffer.end.int, %magma.args.buffer.start.int\n  call void @llvm.memset.p0.i64(ptr %magma.args.buffer, i8 0, i64 %magma.args.buffer.bytes, i1 false)\n")
         if windowsTarget:
@@ -7748,7 +8700,7 @@ resolveTracePushSymbolIn(file fctx.FileCtx*, seen ls.List[str]*) !$str:
             throw "core error trace recorder is missing"
         ..
     ..
-    try seen.pushRight(try strings.copy(file.path))
+    try seen.pushRight(file.path)
     declaration, localError := file.module.getDeclFromName("errorTracePush")
     if localError.ok():
         ret try declarationLinkName(declaration)
@@ -7764,7 +8716,7 @@ resolveTracePushSymbolIn(file fctx.FileCtx*, seen ls.List[str]*) !$str:
 ..
 
 resolveTracePushSymbol(file fctx.FileCtx*) !$str:
-    seen := try ls.new[str](ctx.alloc, freeLoweredArgument)
+    seen := try ls.new[str](ctx.alloc, none)
     defer seen.free()
     ret try resolveTracePushSymbolIn(file, addrof seen)
 ..
@@ -7779,7 +8731,159 @@ mainContextType(file fctx.FileCtx*) !$str:
     ..
 ..
 
+tryExpressionNode(node nt.Node*) !nt.Expr*:
+    ret try node.implBorrow[nt.Expr]()
+..
+
+isUnresolvedNumericType(type nt.Type*) bool:
+    match type as value:
+    case nt.Type.IntAny:
+        ret true
+    case nt.Type.FloatAny:
+        ret true
+    else:
+        ret false
+    ..
+..
+
+isInlineDirectiveArgument(file fctx.FileCtx*, expression nt.Expr*) !bool:
+    for i := 0 to file.astNodes.count():
+        node := try file.astNodes.get(i)
+        candidate, candidateError := tryExpressionNode(node)
+        if candidateError.nok():
+            continue
+        ..
+        match candidate as value:
+        case nt.Expr.InlineLLVM:
+            for j := 0 to value.args.count():
+                if try value.args.get(j) == expression:
+                    ret true
+                ..
+            ..
+        else:
+            continue
+        ..
+    ..
+    ret false
+..
+
+loweringDiagnosticSite(file fctx.FileCtx*) !LoweringDiagnosticSite:
+    site := LoweringDiagnosticSite(position=org.FilePos(line=0, column=0), hasSourceSpan=false, sourceStart=0, sourceEnd=0)
+    for i := 0 to file.astNodes.count():
+        node := try file.astNodes.get(i)
+        expression, expressionError := tryExpressionNode(node)
+        if expressionError.nok():
+            continue
+        ..
+        if try isInlineDirectiveArgument(file, expression):
+            continue
+        ..
+        expressionTypeValue, typeError := expressionType(expression)
+        if typeError.nok() || not isUnresolvedNumericType(expressionTypeValue):
+            continue
+        ..
+        match expression as source:
+        case nt.Expr.Literal:
+            site.position = source.sourcePos
+            site.sourceStart = source.sourceStart
+            site.sourceEnd = source.sourceEnd
+            site.hasSourceSpan = source.sourceEnd > source.sourceStart
+        case nt.Expr.Zero:
+            site.position = source.sourcePos
+        case nt.Expr.Named:
+            site.position = source.sourcePos
+        case nt.Expr.EnumVariant:
+            site.position = source.sourcePos
+        case nt.Expr.InferredStructConstructor:
+            site.position = source.sourcePos
+        case nt.Expr.VarDef:
+            site.position = source.sourcePos
+        case nt.Expr.VarDefAssign:
+            site.position = source.sourcePos
+        case nt.Expr.Binary:
+            site.position = source.sourcePos
+        case nt.Expr.DirectCall:
+            site.position = source.sourcePos
+        case nt.Expr.TemplatedDirectCall:
+            site.position = source.sourcePos
+        case nt.Expr.IndirectCall:
+            site.position = source.sourcePos
+            site.sourceStart = source.sourceStart
+            site.sourceEnd = source.sourceEnd
+            site.hasSourceSpan = source.sourceEnd > source.sourceStart
+        case nt.Expr.TemplatedIndirectCall:
+            site.position = source.sourcePos
+            site.sourceStart = source.sourceStart
+            site.sourceEnd = source.sourceEnd
+            site.hasSourceSpan = source.sourceEnd > source.sourceStart
+        case nt.Expr.Try:
+            site.position = source.sourcePos
+            site.sourceStart = source.sourceStart
+            site.sourceEnd = source.sourceEnd
+            site.hasSourceSpan = source.sourceEnd > source.sourceStart
+        case nt.Expr.Assign:
+            site.position = source.sourcePos
+        case nt.Expr.Return:
+            site.position = source.sourcePos
+        case nt.Expr.Throw:
+            site.position = source.sourcePos
+        else:
+            site = site
+        ..
+        ret site
+    ..
+    ret site
+..
+
+logLoweringDiagnostic(file fctx.FileCtx*, site LoweringDiagnosticSite, code str, message str, help str) !void:
+    if file.collectDiagnostics:
+        try file.addFrontendDiagnostic(code, message, help, 1, site.position)
+        ret
+    ..
+    try gl.lockStdout.lock()
+    defer gl.lockStdout.unlock()
+    comperr.CompErr(
+        file=file,
+        org=org.Origin(filePath=file.path, position=site.position),
+        spanLength=0,
+        hasSourceSpan=site.hasSourceSpan,
+        sourceStart=site.sourceStart,
+        sourceEnd=site.sourceEnd,
+        relatedFile=none,
+        relatedPos=org.FilePos(line=0, column=0),
+        relatedMore=none,
+        code=code,
+        msg=message,
+        help=help,
+        sev=comperr.Severity.ERROR,
+    ).log()
+..
+
+logMissingLoweringTypeParameter(file fctx.FileCtx*, site LoweringDiagnosticSite, loweringError error) !void:
+    message := try strings.concat("LLVM lowering could not resolve generic type parameter ", loweringError.message())
+    defer message.free()
+    try logLoweringDiagnostic(file, site, "LOWERING_TYPE_PARAMETER", message, "The compiler could not substitute a concrete type for this parameter.")
+..
+
 pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
+    result, loweringError := emitModuleImpl(file, isMainPackage, traceErrors)
+    if loweringError.nok():
+        if loweringError.code() == ERR_UNRESOLVED_NUMERIC_LOWERING:
+            site := try loweringDiagnosticSite(file)
+            try logLoweringDiagnostic(file, site, "LOWERING_NUMERIC_TYPE", "numeric expression reached LLVM lowering without a concrete type", "Give the expression an explicit numeric type or use it where a numeric type is known.")
+            throw errs.failure("LLVM lowering stopped after reporting an unresolved numeric type")
+        ..
+        if loweringError.code() == ERR_MISSING_LOWERING_TYPE_PARAMETER:
+            site := LoweringDiagnosticSite(position=org.FilePos(line=0, column=0), hasSourceSpan=false, sourceStart=0, sourceEnd=0)
+            try logMissingLoweringTypeParameter(file, site, loweringError)
+            throw errs.failure("LLVM lowering stopped after reporting an unresolved generic type parameter")
+        ..
+        throw loweringError
+    ..
+    ret move result
+..
+
+emitModuleImpl(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
     traceSymbol str
     if traceErrors:
         traceSymbol = try resolveTracePushSymbol(file)
@@ -7788,7 +8892,7 @@ pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
     ..
     defer traceSymbol.free()
     entry dclr.Decl* = none
-    if isMainPackage:
+    if isMainPackage && not gl.DLL_OUTPUT:
         entry = try mainEntryPoint(file)
         if entry == none:
             throw "main package has no top-level main function"
@@ -7796,6 +8900,11 @@ pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
     ..
     output := try builder.new()
     defer output.free()
+    metadata := try builder.new()
+    defer metadata.free()
+    reflectedTypes := try hm.new[bool](8, none)
+    defer reflectedTypes.free()
+    reflection := ReflectionEmission(output=addrof metadata, seen=addrof reflectedTypes)
     try output.appendBorrowed("; Magma module\n")
     try output.appendBorrowed("target triple = \"")
     try output.appendCopy(gl.targetTriple)
@@ -7803,6 +8912,7 @@ pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
     try output.appendBorrowed("%type.error = type { ptr, i32, i16, i16 }\n")
     try output.appendBorrowed("%type.str = type { ptr, i64, ptr, ptr }\n")
     try output.appendBorrowed("%type.slice = type { ptr, i64 }\n")
+    try emitStructLayout(addrof output, try coreRuntimeFunction("prototype"))
     try output.appendBorrowed("declare i32 @memcmp(ptr, ptr, i64)\n")
     if entry == none:
         try output.appendBorrowed("@magma.context.root = external thread_local global ptr\n")
@@ -7839,9 +8949,6 @@ pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
             case nt.HeaderKind.Templated:
                 continue
             ..
-        case nt.GlobalStmt.Proto:
-            declaration := try file.module.getDecl(globalValue.id)
-            try emitProtoDefinition(addrof output, declaration)
         case nt.GlobalStmt.Union:
             declaration := try file.module.getDecl(globalValue.id)
             try emitUnionDefinition(addrof output, declaration)
@@ -7858,12 +8965,9 @@ pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
     ..
     try appendImportedDeclarations(addrof output, file)
     if entry != none:
-        entryContextType := try mainContextType(file)
-        onerror entryContextType.free()
         try output.appendBorrowed("@magma.context.root = thread_local global ")
-        try output.appendCopy(entryContextType)
+        try output.appendOwned(try mainContextType(file))
         try output.appendBorrowed(" zeroinitializer\n")
-        entryContextType.free()
     ..
     for i := 0 to file.astRoot.statements.count():
         globalStatement := try file.astRoot.statements.get(i)
@@ -7878,7 +8982,7 @@ pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
             case nt.HeaderKind.Templated:
                 continue
             case nt.HeaderKind.Plain:
-                try emitFunction(addrof output, globalValue.header.decl, globalValue.retType, globalValue.body, traceSymbol)
+                try emitFunction(addrof output, addrof reflection, globalValue.header.decl, globalValue.retType, globalValue.body, traceSymbol)
             ..
         case nt.GlobalStmt.Method:
             method := nt.loadGlobalStatementNode(globalValue.methodBody)
@@ -7891,7 +8995,7 @@ pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
                 case nt.HeaderKind.Templated:
                     continue
                 case nt.HeaderKind.Plain:
-                    try emitFunction(addrof output, methodValue.header.decl, methodValue.retType, methodValue.body, traceSymbol)
+                    try emitFunction(addrof output, addrof reflection, methodValue.header.decl, methodValue.retType, methodValue.body, traceSymbol)
                 ..
             else:
                 throw "method body is not a function"
@@ -7901,7 +9005,7 @@ pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
             try output.appendBorrowed("\n")
         case nt.GlobalStmt.Variable:
             declaration := try file.module.getDecl(globalValue.id)
-            try emitGlobal(addrof output, declaration, globalValue.type, globalValue.initializer, globalValue.isGlobal, globalValue.isConst)
+            try emitGlobal(addrof output, addrof reflection, declaration, globalValue.type, globalValue.initializer, globalValue.isGlobal, globalValue.isConst)
         else:
             continue
         ..
@@ -7909,11 +9013,14 @@ pub emitModule(file fctx.FileCtx*, isMainPackage bool, traceErrors bool) !$str:
     for i := 0 to file.specializations.count():
         specialization := try file.specializations.get(i)
         if specialization.isFunction:
-            try emitSpecializedFunction(addrof output, specialization, traceSymbol)
+            try emitSpecializedFunction(addrof output, addrof reflection, specialization, traceSymbol)
         ..
     ..
     if entry != none:
         try appendMainEntryPoint(addrof output, file, entry)
+    ..
+    if metadata.totalBytes != 0:
+        try output.appendOwned(try metadata.build())
     ..
     ret try output.build()
 ..

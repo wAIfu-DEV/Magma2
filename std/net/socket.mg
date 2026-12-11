@@ -186,6 +186,10 @@ Socket.write(bytes str) !u64:
     ret try this.send(bytes)
 ..
 
+Socket.writeRaw(bytes str) !u64:
+    ret try this.send(bytes)
+..
+
 Socket.reader() !reader.Reader:
     try this.requireOpen()
     ret this.protoBorrow()

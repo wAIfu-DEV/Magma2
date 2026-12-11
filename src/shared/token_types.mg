@@ -7,6 +7,7 @@ use "std:errors" errs
 use "std:hash_map" hmp
 use "std:cast" cast
 use "std:strings" strgs
+use "std:memory" mem
 
 use "origin" org
 
@@ -95,6 +96,7 @@ pub enum KwType u8(
     SHIFT_R
     ANDAND
     OROR
+    TYPEINFO
     SIZEOF
     CONTINUE
     BREAK
@@ -178,6 +180,7 @@ global KwTypeToRepr str[] = [KwType._END]str(
     KwType.SHIFT_R = ">>"
     KwType.ANDAND = "&&"
     KwType.OROR = "||"
+    KwType.TYPEINFO = "typeinfo"
     KwType.SIZEOF = "sizeof"
     KwType.CONTINUE = "continue"
     KwType.BREAK  = "break"
@@ -215,6 +218,20 @@ global KwFirstByteHead := [256]u8
 global KwFirstByteNext := [KwType._END]u8
 # The map is process-wide, so its initialized flag must be process-wide too.
 global _kwMapInit bool = false
+
+# The keyword lookup map uses ctx.alloc, so its storage belongs to the current
+# compiler analysis generation. Clear the process-wide handle before that
+# generation is retired and rebuild it for the next analysis.
+pub resetKwMap() void:
+    KwReprToType = mem.zeroValue[hmp.HashMap[KwType]]()
+    for i u64 = 0 to KwFirstByteHead.count():
+        KwFirstByteHead[i] = 0
+    ..
+    for i u64 = 0 to KwFirstByteNext.count():
+        KwFirstByteNext[i] = 0
+    ..
+    _kwMapInit = false
+..
 
 pub initKwMap() !void:
     if _kwMapInit:
@@ -274,6 +291,8 @@ pub getKwFromRepr(repr str) !KwType:
 pub Token(
     repr str
     pos org.FilePos
+    sourceStart u64
+    sourceEnd u64
     type TkType
     kwType KwType
 )

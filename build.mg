@@ -1,6 +1,6 @@
 mod main
 
-# Used for bootstrap building using the compiler implemented in golang
+# Rebuilds the compiler with a compatible self-hosted compiler.
 # @author devan
 # @author codex (GPT6 Luna)
 
@@ -139,15 +139,15 @@ writeCompilerVersion() !void:
 main() !u32:
     try writeTargetInfo()
     try writeCompilerVersion()
-    fs.removeFile("./magma")
-
-    process := try proc.spawn("magma", []str(
-        "--preset", "fast-runtime",
-        "--std", "std",
-        "--out", "magma",
+    process := try proc.spawn("./magma", []str(
+        "-O1",
+        "--output", "magma.next",
         "main.mg",
     ))
 
     code := try process.await()
+    if code == 0:
+        try fs.replace("magma.next", "magma")
+    ..
     ret code
 ..

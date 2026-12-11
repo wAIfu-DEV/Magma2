@@ -21,9 +21,13 @@ pub copy(source ptr, destination ptr, n u64) void:
     unsafe:
         au u8* = source
         bu u8* = destination
-        bounded au by n, bu by n:
-            copyBytes(au, bu, n)
+
+        for i u64 = 0 to n:
+            bu[i] = au[i]
         ..
+        #bounded au by n, bu by n:
+        #    copyBytes(au, bu, n)
+        #..
     ..
 ..
 

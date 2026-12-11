@@ -71,6 +71,11 @@ pub stderrUnbuffered() writer.Writer:
     ret impl_file.stderr()
 ..
 
+# Reports whether standard output is attached to a terminal.
+pub stdoutIsTerminal() bool:
+    ret impl_file.stdoutIsTerminal()
+..
+
 # Returns a buffered reader for standard input.
 # @complexity O(1).
 # @ownership Close the returned reader to release its buffer.

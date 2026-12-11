@@ -280,7 +280,7 @@ destr Format.toStr(a alc.Allocator) !$str:
         throw constructionErr
     ..
     countWriter := CountWriter(value=0)
-    counter := countWriter.proto[writer.Writer]()
+    counter := countWriter.protoBorrow[writer.Writer]()
     total u64, countErr error = writeParts(this, counter)
     if countErr.nok():
         release(this)
@@ -294,7 +294,7 @@ destr Format.toStr(a alc.Allocator) !$str:
     onerror result.free()
 
     sink := BufferSink(out=strings.toPtr(result), offset=0)
-    out := sink.proto[writer.Writer]()
+    out := sink.protoBorrow[writer.Writer]()
     ignored u64, writeErr error = writeParts(this, out)
     release(this)
     if writeErr.nok(): throw writeErr ..

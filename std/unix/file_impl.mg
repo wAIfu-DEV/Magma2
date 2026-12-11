@@ -18,6 +18,7 @@ ext ext_unix_write write(fd c.int, buf ptr, count u64) i64
 ext ext_unix_read  read(fd c.int, buf ptr, count u64) i64
 ext ext_unix_pread pread(fd c.int, buf ptr, count u64, offset i64) i64
 ext ext_unix_lseek lseek(fd c.int, offset i64, whence c.int) i64
+ext ext_unix_isatty isatty(fd c.int) c.int
 
 # Magma globals are thread-local by default. These syscall result slots avoid
 # repeated stack allocation without sharing state between threads.
@@ -153,10 +154,29 @@ pub stdoutConst() writer.ConstWriter*:
     ret addrof gl_stdoutWriter
 ..
 
+# No-error stdout path for C ABI callbacks that cannot receive Magma context.
+pub noctx writeNoContext(bytes str) void:
+    total u64 = 0
+    loop total < bytes.__byteCount:
+        offsetI64 i64 = @llvm("bitcast", total, i64)
+        next u8* = @llvm("offset", bytes.__data, offsetI64, u8*)
+        written i64 = ext_unix_write(1, next, bytes.__byteCount - total)
+        if written <= 0:
+            ret
+        ..
+        writtenUnsigned u64 = @llvm("bitcast", written, u64)
+        total = total + writtenUnsigned
+    ..
+..
+
 # Returns a writer for standard error.
 # O(1).
 pub stderr() writer.Writer:
     ret gl_stderr.protoBorrow()
+..
+
+pub stdoutIsTerminal() bool:
+    ret ext_unix_isatty(1) != 0
 ..
 
 Stdin impl reader.Reader(handle ptr)

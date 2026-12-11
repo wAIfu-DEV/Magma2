@@ -6,6 +6,7 @@ use "std:errors" as errors
 use "std:checked" as checked
 use "std:cast" as cast
 use "std:llvm" as low
+use "std:core" as core
 
 # Generic allocator interface backed by a compiler-generated immutable vtable.
 pub proto Allocator(
@@ -44,15 +45,9 @@ pub noctx empty() Allocator:
     ret value
 ..
 
-# The first two machine words of a borrowed Allocator are its wrapper vtable
-# and the implementation pointer kept in inline proto storage. Strings retain
-# those two words and reconstruct a borrowed proto when releasing their data.
+# Strings retain the vtable and implementation pointer from a borrowed
+# Allocator and reconstruct the descriptor when releasing their data.
 # The implementation must stay alive until every string using it is released.
-AllocatorBorrowedHeader(
-    vtable ptr
-    implementation ptr
-)
-
 AllocatorEmbeddedFields(
     implementation ptr
     vtable ptr
@@ -63,16 +58,16 @@ pub noctx fromEmbedded(p ptr) Allocator:
         fields AllocatorEmbeddedFields* = low.reinterpret[AllocatorEmbeddedFields](p)
         value Allocator
         value.vtable = fields.vtable
-        raw AllocatorBorrowedHeader* = low.reinterpret[AllocatorBorrowedHeader](addrof value)
-        raw.implementation = fields.implementation
+        raw core.prototype* = low.reinterpret[core.prototype](addrof value)
+        raw.__impl = fields.implementation
         ret value
     ..
 ..
 
 pub noctx Allocator.implementation() ptr:
     unsafe:
-        raw AllocatorBorrowedHeader* = low.reinterpret[AllocatorBorrowedHeader](this)
-        ret raw.implementation
+        raw core.prototype* = low.reinterpret[core.prototype](this)
+        ret raw.__impl
     ..
 ..
 

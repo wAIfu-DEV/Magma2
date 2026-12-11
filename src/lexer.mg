@@ -185,6 +185,8 @@ Lexer.pushTokenAndClearBuff(tk tkt.Token) !void:
         repr="",
         type=tkt.TkType.NAME,
         pos=this.pos,
+        sourceStart=0,
+        sourceEnd=0,
         kwType=tkt.KwType.NONE,
     )
 	this.currTok.pos.column = this.currTok.pos.column + 1
@@ -196,6 +198,8 @@ Lexer.pushTokenBuff() !void:
     ..
 
 	this.currTok.repr = try this.flushReprBuff()
+    this.currTok.sourceStart = this.tokStart
+    this.currTok.sourceEnd = this.idx
 
     if this.currTok.type == tkt.TkType.NONE || this.currTok.type == tkt.TkType.NAME:
         kwType, err := tkt.getKwFromRepr(this.currTok.repr)
@@ -212,6 +216,8 @@ Lexer.pushTokenBuff() !void:
         repr="",
         type=tkt.TkType.NAME,
         pos=this.pos,
+        sourceStart=0,
+        sourceEnd=0,
         kwType=tkt.KwType.NONE,
     )
 	this.currTok.pos.column = this.currTok.pos.column + 1
@@ -246,10 +252,14 @@ characterEscape(cpt utf.Codepoint) utf.Codepoint:
 ..
 
 errorFatal(l Lexer*, code str, msg str, help str, pos org.FilePos) !void:
+    if l.file.collectDiagnostics:
+        try l.file.addFrontendDiagnostic(code, msg, help, 1, pos)
+    ..
     l.errors.pushRight(comperr.CompErr(
         sev=comperr.Severity.ERROR, code=code, msg=msg, help=help,
-        file=l.file, org=org.Origin(filePath=l.file.path, position=pos),
+        file=l.file, org=org.Origin(filePath=l.file.path, position=pos), spanLength=0, hasSourceSpan=false, sourceStart=0, sourceEnd=0,
         relatedFile=none, relatedPos=org.FilePos(line=0, column=0),
+        relatedMore=none,
     ))
     throw msg
 ..
@@ -257,6 +267,7 @@ errorFatal(l Lexer*, code str, msg str, help str, pos org.FilePos) !void:
 lexLitChar(l Lexer*, cpt utf.Codepoint) !void:
     delim := cpt
     start := l.pos
+    startOffset := l.idx
 
     consumeSize(l, cast.u8to64(cpt.width))
 
@@ -318,7 +329,7 @@ lexLitChar(l Lexer*, cpt utf.Codepoint) !void:
         throw "char lit repr size mismatch"
     ..
 
-    l.tokens.pushRight(tkt.Token(kwType=tkt.KwType.NONE, type=kind, pos=start, repr=strgs.fromPtrMove(move repr, w64)))
+    l.tokens.pushRight(tkt.Token(kwType=tkt.KwType.NONE, type=kind, pos=start, sourceStart=startOffset, sourceEnd=l.idx, repr=strgs.fromPtrMove(move repr, w64)))
     ret
 ..
 
@@ -365,12 +376,17 @@ handleNonAlphaKeyword(l Lexer*, cpt utf.Codepoint) !tkt.Token:
     ret tkt.Token(
         repr=bestMatch,
         pos=l.pos,
+        sourceStart=l.idx,
+        sourceEnd=l.idx + bestSize,
         type=tkt.TkType.KEYWORD,
         kwType=bestKwType,
     )
 ..
 
 printErrors(l Lexer*) !void:
+    if l.file.collectDiagnostics:
+        ret
+    ..
     w := try gl.startLog(log.LogLevel.DEBUG)
     defer w.end()
 
@@ -387,7 +403,7 @@ toggleCommentModeOff(l Lexer*, cpt utf.Codepoint) !void:
 
     try l.tokens.pushRight(tkt.Token(
         kwType=tkt.KwType.NEWLINE, type=tkt.TkType.KEYWORD,
-        pos=l.pos, repr="\n"
+        pos=l.pos, sourceStart=l.idx, sourceEnd=l.idx + cast.u8to64(cpt.width), repr="\n"
     ))
     l.pos.line = l.pos.line + 1
     l.pos.column = 0
@@ -438,6 +454,8 @@ commitToken(l Lexer*, cpt utf.Codepoint) !void:
         try l.tokens.pushRight(tkt.Token(
             repr="\n",
             pos=l.pos,
+            sourceStart=l.idx,
+            sourceEnd=l.idx + cast.u8to64(cpt.width),
             type=tkt.TkType.KEYWORD,
             kwType=tkt.KwType.NEWLINE,
         ))
@@ -524,7 +542,7 @@ pub run(f fctx.FileCtx*) !$ls.List[tkt.Token]:
                 continue
             ..
             if cpt.value == `\n`:
-                try l.tokens.pushRight(tkt.Token(kwType=tkt.KwType.NEWLINE, type=tkt.TkType.KEYWORD, pos=l.pos, repr="\n"))
+                try l.tokens.pushRight(tkt.Token(kwType=tkt.KwType.NEWLINE, type=tkt.TkType.KEYWORD, pos=l.pos, sourceStart=l.idx, sourceEnd=l.idx + cast.u8to64(cpt.width), repr="\n"))
                 l.pos.line = l.pos.line + 1
                 l.pos.column = 0
                 consumeSize(l, cast.u8to64(cpt.width))

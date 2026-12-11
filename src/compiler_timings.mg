@@ -5,18 +5,20 @@ mod compiler_timings
 
 use "std:sort" sort
 use "std:list" ls
+use "std:stable_list" stable
+use "compiler_backend" backend
 use "std:time" time
 use "helper/logger" log
 use "shared/global" gl
 use "shared/filectx" fctx
 
-sort(a u64, b u64) i64:
+compareU64(a u64, b u64) i64:
     if a < b: ret -1 ..
     if a > b: ret 1 ..
     ret 0
 ..
 
-pub printTimings(pipelineElapsedMs u64, checkElapsedMs u64, cacheLookupElapsedMs u64, loweringElapsedMs u64, assemblyWaitElapsedMs u64, linkElapsedMs u64, backendElapsedMs u64, unmeasuredMs u64, elapsedTotalMs u64) !void:
+pub printTimings(pipelineElapsedMs u64, checkElapsedMs u64, safetyElapsedMs u64, cacheLookupElapsedMs u64, loweringElapsedMs u64, assemblyWaitElapsedMs u64, linkElapsedMs u64, unmeasuredMs u64, elapsedTotalMs u64, loweredModules stable.StableList[backend.BackendWork]*) !void:
     try gl.startLog(log.LogLevel.DEFAULT).writeLn("Compilation timings:").end()
     gl.lockTimings.lock()
     lexTimes := gl.timingLex.view()
@@ -27,8 +29,8 @@ pub printTimings(pipelineElapsedMs u64, checkElapsedMs u64, cacheLookupElapsedMs
     lexP99 u64 = 0
     parseP99 u64 = 0
     if timingCount > 0:
-        sort.quick[u64](lexTimes, sort)
-        sort.quick[u64](parseTimes, sort)
+        sort.quick[u64](lexTimes, compareU64)
+        sort.quick[u64](parseTimes, compareU64)
         lexTotal u64 = 0
         parseTotal u64 = 0
         for i := 0 to timingCount:
@@ -49,20 +51,40 @@ pub printTimings(pipelineElapsedMs u64, checkElapsedMs u64, cacheLookupElapsedMs
     ..
     gl.lockTimings.unlock()
 
-    try gl.startLog(log.LogLevel.DEFAULT).write("  Async pipeline:   ").writeUint64(pipelineElapsedMs).writeLn("ms").end()
+    try gl.startLog(log.LogLevel.DEFAULT).writeLn("  Frontend:").end()
+    try gl.startLog(log.LogLevel.DEFAULT).write("    Async pipeline: ").writeUint64(pipelineElapsedMs).writeLn("ms").end()
     if timingCount > 0:
-        try gl.startLog(log.LogLevel.DEFAULT).write("    Lexing:         avg: ").writeUint64(lexAverage).write("µs, p99: ").writeUint64(lexP99).writeLn("µs").end()
-        try gl.startLog(log.LogLevel.DEFAULT).write("    Parsing:        avg: ").writeUint64(parseAverage).write("µs, p99: ").writeUint64(parseP99).writeLn("µs").end()
+        try gl.startLog(log.LogLevel.DEFAULT).write("      Lexing:       avg: ").writeUint64(lexAverage).write("µs, p99: ").writeUint64(lexP99).writeLn("µs").end()
+        try gl.startLog(log.LogLevel.DEFAULT).write("      Parsing:      avg: ").writeUint64(parseAverage).write("µs, p99: ").writeUint64(parseP99).writeLn("µs").end()
     ..
-    try gl.startLog(log.LogLevel.DEFAULT).write("\n  Semantic check:   ").writeUint64(checkElapsedMs).writeLn("ms").end()
-    try gl.startLog(log.LogLevel.DEFAULT).write("  LLVM backend:     ").writeUint64(backendElapsedMs).writeLn("ms").end()
-    try gl.startLog(log.LogLevel.DEFAULT).write("    Cache lookup:   ").writeUint64(cacheLookupElapsedMs).writeLn("ms").end()
+    try gl.startLog(log.LogLevel.DEFAULT).write("    Semantic check: ").writeUint64(checkElapsedMs).writeLn("ms").end()
+    try gl.startLog(log.LogLevel.DEFAULT).write("    Safety check:   ").writeUint64(safetyElapsedMs).writeLn("ms").end()
+    try gl.startLog(log.LogLevel.DEFAULT).write("    Cache lookup:   ").writeUint64(cacheLookupElapsedMs).writeLn("ms (overlaps safety checking)").end()
     try gl.startLog(log.LogLevel.DEFAULT).write("    IR lowering:    ").writeUint64(loweringElapsedMs).writeLn("ms").end()
+    if loweredModules.count() > 0:
+        try printModuleLoweringTimings(loweredModules)
+    ..
+    try gl.startLog(log.LogLevel.DEFAULT).writeLn("  Backend:").end()
     try gl.startLog(log.LogLevel.DEFAULT).write("    Assembly wait:  ").writeUint64(assemblyWaitElapsedMs).writeLn("ms (overlaps lowering)").end()
     try gl.startLog(log.LogLevel.DEFAULT).write("    ThinLTO link:   ").writeUint64(linkElapsedMs).writeLn("ms").end()
     try gl.startLog(log.LogLevel.DEFAULT).write("  Other:            ").writeUint64(unmeasuredMs).writeLn("ms").end()
     try gl.startLog(log.LogLevel.DEFAULT).write("  Total:            ").writeUint64(elapsedTotalMs).writeLn("ms").end()
     try gl.startLog(log.LogLevel.DEFAULT).write("\n  File count:       ").writeUint64(timingCount).writeLn("\n").end()
+..
+
+printModuleLoweringTimings(modules stable.StableList[backend.BackendWork]*) !void:
+    samples := try ls.new[u64](ctx.alloc, none)
+    defer samples.free()
+    count := modules.count()
+    total u64 = 0
+    for i := 0 to count:
+        work := try modules.get(i)
+        try samples.pushRight(work.loweringUs)
+        total = total + work.loweringUs
+    ..
+    sort.quick[u64](samples.view(), compareU64)
+    p99 := try samples.get((count * 99 + 99) / 100 - 1)
+    try gl.startLog(log.LogLevel.DEFAULT).write("      Per module:   avg: ").writeUint64(total / count).write("µs, p99: ").writeUint64(p99).writeLn("µs").end()
 ..
 
 printFileTiming(file fctx.FileCtx*, pathWidth u64, lexWidth u64, parseWidth u64, checkWidth u64) !void:

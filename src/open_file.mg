@@ -3,9 +3,7 @@ mod open_file
 # Opens and does some pre-processing on magma source files 
 # @author devan
 
-use "std:fs" fs
 use "std:file" file
-use "std:buffered" buf
 use "std:strings" strgs
 
 use "shared/filectx" fctx
@@ -27,27 +25,48 @@ pub openFile(path str) !$fctx.FileCtx:
     defer f.close()
 
     rd := try f.reader()
-    bfrd := try buf.readerBuffered(rd)
-    defer bfrd.close()
+    content := try rd.read(f.count()) # TODO: add readall util
+    defer content.free()
+    ret try openFileContent(path, content, false)
+..
 
-    firstLn := try bfrd.readLn()
-    defer firstLn.free()
+# Builds a file context from editor-owned text. The context copies the text so
+# the caller can replace its document snapshot as soon as this returns.
+pub openFileWithText(path str, content str) !$fctx.FileCtx:
+    ret try openFileContent(path, content, true)
+..
 
-    try f.seek(0, 0)
+openFileContent(path str, content str, collectDiagnostics bool) !$fctx.FileCtx:
+    firstLineEnd := content.countBytes()
+    newline := strgs.byteAt("\n", 0)
+    for i := 0 to content.countBytes():
+        if strgs.byteAt(content, i) == newline:
+            firstLineEnd = i
+            break
+        ..
+    ..
+    firstLn := try strgs.view(content, 0, firstLineEnd)
     modName := try parseFirstLn(firstLn)
-
+    ownedPath, pathCopyError := strgs.copy(path)
+    if pathCopyError.nok():
+        modName.free()
+        throw pathCopyError
+    ..
     fc fctx.FileCtx, contextError error = fctx.new()
     if contextError.nok():
         modName.free()
+        ownedPath.free()
         throw contextError
     ..
-    fc.path = path
+    fc.path = move ownedPath
     fc.modName = move modName
-    fc.content = try rd.read(f.count()) # TODO: add readall util
+    fc.content = try strgs.copy(content)
+    if collectDiagnostics:
+        try fc.enableFrontendDiagnostics()
+    ..
 
     # register every line start idx
     # use for compiler errors
-    newline := strgs.byteAt("\n", 0)
     fc.lineIdx.pushRight(0)
     for cIdx := 0 to fc.content.countBytes():
         if strgs.byteAt(fc.content, cIdx) == newline:

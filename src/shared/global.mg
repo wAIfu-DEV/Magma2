@@ -6,6 +6,7 @@ mod global_state
 
 use "std:hash_map" hm
 use "std:future" future
+use "std:abort" abort
 use "std:locker" lck
 use "std:atomic" atomic
 use "std:adaptive_spinlock" adsl
@@ -19,12 +20,6 @@ use "../helper/logger" lg
 use "node_types" nt
 use "filectx" fctx
 use "../decl_resolver" dclr
-
-pub ProtoPayloadSize(
-    prototype dclr.Decl*
-    size u64
-    alignment u64
-)
 
 pub AggregateLayout(
     declaration dclr.Decl*
@@ -40,11 +35,21 @@ pub const UNSET str = "unset"
 # reference-safety analysis.
 pub const SAFETY_FEATURES_ENABLED bool = true
 
+# Enables reuse of successful safety-check results for an identical checked graph.
+pub const FEATURE_SAFETY_CACHE bool = true
+
+# Build-time A/B switch for runtime native mod support. Keep every compiler,
+# generated-runtime, and post-link modding path behind this flag; --naked
+# additionally forces the feature off for a particular output.
+pub global MODDING_FEATURE bool
+pub global DLL_OUTPUT bool
+
 pub global logger lg.Logger
 pub global stdout buf.Writer
 pub global stdin buf.Reader
 
 pub global cwd str = UNSET
+pub global compilerPath str = UNSET
 pub global stdLibRoot str = UNSET
 pub global mainUniqueName str = UNSET
 pub global targetTriple str = UNSET
@@ -60,8 +65,6 @@ pub global files hm.HashMap[fctx.FileCtx*]
 pub global lockFiles lck.Locker
 pub global importedFiles sl.StableList[fctx.FileCtx]
 pub global lockImportedFiles lck.Locker
-pub global protoPayloadSizes ls.List[ProtoPayloadSize]
-pub global lockProtoPayloadSizes lck.Locker
 pub global aggregateLayouts ls.List[AggregateLayout]
 pub global lockAggregateLayouts lck.Locker
 pub global lockStdout lck.Locker
@@ -70,6 +73,13 @@ pub global timingParse ls.List[u64]
 pub global lockTimings lck.Locker
 
 pub global pipelineRunner fn(str) !$future.Future[error]
+pub global pipelineCancellation abort.Signal
+pub global openDocumentTextProvider fn(ptr, str) !$str
+pub global openDocumentTextContext ptr
+pub global frontendDiagnosticsPublisher fn(ptr, fctx.FileCtx*) !void
+pub global frontendDiagnosticsPublisherContext ptr
+pub global LSP_MODE bool
+pub global prettyDiagnostics bool
 
 pub global moduleNames hm.HashMap[ModuleID]
 pub global lockModuleNames lck.Locker
@@ -77,7 +87,6 @@ pub global lockModuleNames lck.Locker
 global pipelineLockStorage adsl.AdaptiveSpinLock
 global filesLockStorage adsl.AdaptiveSpinLock
 global importedFilesLockStorage adsl.AdaptiveSpinLock
-global protoPayloadSizesLockStorage adsl.AdaptiveSpinLock
 global aggregateLayoutsLockStorage adsl.AdaptiveSpinLock
 global stdoutLockStorage adsl.AdaptiveSpinLock
 global timingsLockStorage adsl.AdaptiveSpinLock
@@ -89,6 +98,13 @@ pub initGlobal() !void:
     lockPipelines = pipelineLockStorage.protoBorrow()
 
     runningPipelines = atomic.newU64(0)
+    pipelineCancellation = abort.Signal(state=none)
+    openDocumentTextProvider = none
+    openDocumentTextContext = none
+    frontendDiagnosticsPublisher = none
+    frontendDiagnosticsPublisherContext = none
+    LSP_MODE = false
+    prettyDiagnostics = false
 
     files = try hm.new[fctx.FileCtx*](16, none)
     filesLockStorage = adsl.new()
@@ -96,9 +112,6 @@ pub initGlobal() !void:
     importedFiles = try sl.new[fctx.FileCtx](ctx.alloc, none)
     importedFilesLockStorage = adsl.new()
     lockImportedFiles = importedFilesLockStorage.protoBorrow()
-    protoPayloadSizes = try ls.new[ProtoPayloadSize](ctx.alloc, none)
-    protoPayloadSizesLockStorage = adsl.new()
-    lockProtoPayloadSizes = protoPayloadSizesLockStorage.protoBorrow()
     aggregateLayouts = try ls.new[AggregateLayout](ctx.alloc, none)
     aggregateLayoutsLockStorage = adsl.new()
     lockAggregateLayouts = aggregateLayoutsLockStorage.protoBorrow()

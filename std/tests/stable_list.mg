@@ -2,9 +2,30 @@ mod main
 
 use "std:errors" as errors
 use "std:heap" as heap
+use "std:fake_alloc" as fake
 use "std:stable_list" as stable_list
 
+global cleanedValue u64
+
+recordCleanup(value $u64) void:
+    cleanedValue = value
+..
+
+checkFailedAppend() !void:
+    values := try stable_list.new[u64](heap.allocator(), recordCleanup)
+    defer values.free()
+
+    # Fail page allocation while keeping the page directory's allocator live.
+    values.allocator = fake.allocator()
+    index, failure := values.push(41)
+    if failure.ok() || cleanedValue != 41 || values.count() != 0:
+        throw errors.failure("failed append did not clean up its element")
+    ..
+..
+
 pub main() !void:
+    try checkFailedAppend()
+
     a := heap.allocator()
     values := try stable_list.new[u64](a, none)
     defer values.free()
@@ -29,9 +50,9 @@ pub main() !void:
         ..
         first[0] = 99
     ..
-    zero := try values.get(0)
+    firstValue := try values.get(0)
     unsafe:
-        if zero[0] != 99:
+        if firstValue[0] != 99:
             throw errors.failure("stable list pointer did not refer to its element")
         ..
     ..
