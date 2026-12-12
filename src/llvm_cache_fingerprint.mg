@@ -735,8 +735,6 @@ appendLocalBodies(out builder.Builder*, statement nt.GlobalStmt*) !void:
 pub loweringInputsFingerprint(file fctx.FileCtx*, cache FingerprintCache*, visibleFingerprint str) !$str:
     output := try builder.new()
     defer output.free()
-    # argv[0] identifies the running compiler binary for this cache key.
-    try field(addrof output, gl.compilerPath)
     dependencies := try dependenciesFingerprint(file, cache)
     defer dependencies.free()
     try field(addrof output, dependencies)

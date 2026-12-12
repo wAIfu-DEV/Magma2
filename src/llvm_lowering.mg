@@ -23,7 +23,6 @@ use "shared/origin" org
 use "shared/comperr" comperr
 use "shared/token_types" tokens
 use "shared/global" gl
-use "compiler_version" compilerVersion
 use "compiler_known" known
 use "compiler_platform" platform
 use "shared/node_types" nt

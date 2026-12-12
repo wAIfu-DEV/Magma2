@@ -15,6 +15,7 @@ use "std:strconv" strconv
 use "std:cast" cast
 use "std:builder" builder
 use "std:process" proc
+use "std:random" random
 use "std:future" future
 use "std:time" time
 use "std:abort" abort
@@ -32,6 +33,7 @@ pub Cache(
     identityRoot str
     version str
     targetTriple str
+    temporary bool
 )
 
 pub Lookup(
@@ -76,6 +78,25 @@ stringDigest(value str) !$str:
     ret try digestHex(input)
 ..
 
+@platform("linux")
+runningExecutablePath() !$str:
+    # Open the running image even if its original directory entry was replaced.
+    ret try strings.copy("/proc/self/exe")
+..
+
+@platform("windows")
+runningExecutablePath() !$str:
+    ret try proc.executablePath()
+..
+
+pub executableFingerprint() !$str:
+    executable := try runningExecutablePath()
+    defer executable.free()
+    contents := try fs.readFile(executable)
+    defer contents.free()
+    ret try stringDigest(contents)
+..
+
 fixedUint(value u64) !$str:
     digits := try strconv.formatUint(value)
     defer digits.free()
@@ -95,18 +116,42 @@ join2(left str, right str) !$str:
     ret try path.join([]str(left, right))
 ..
 
-pub open(invocationCwd str, compilerVersion str, targetTriple str) !$Cache:
+cacheDirectory(invocationCwd str, compilerVersion str, temporary bool) !$str:
+    if temporary:
+        parent := try fs.temporaryDir()
+        defer parent.free()
+        nonce := try random.next()
+        digits := try strconv.formatUint(nonce)
+        defer digits.free()
+        name := try strings.concat("magma-", digits)
+        defer name.free()
+        root := try join2(parent, name)
+        onerror root.free()
+        try fs.makeDir(root)
+        ret move root
+    ..
+
     cacheRoot := try join2(invocationCwd, ".magma")
     defer cacheRoot.free()
-    # Each compiler and target uses its own namespace. Other processes may
-    # still be linking against earlier namespaces.
+    # Other processes may still be linking against earlier namespaces.
     versionDigest := try stringDigest(compilerVersion)
     defer versionDigest.free()
     namespace := try strings.concat("v-", versionDigest)
     defer namespace.free()
     root := try join2(cacheRoot, namespace)
-    defer root.free()
+    onerror root.free()
     try fs.makeDirs(root)
+    ret move root
+..
+
+pub open(invocationCwd str, compilerVersion str, targetTriple str, temporary bool) !$Cache:
+    root := try cacheDirectory(invocationCwd, compilerVersion, temporary)
+    onerror root.free()
+    onerror:
+        if temporary:
+            cleanupError := fs.removeTree(root)
+        ..
+    ..
     modulesDir := try join2(root, "modules")
     defer modulesDir.free()
     try fs.makeDirs(modulesDir)
@@ -114,20 +159,22 @@ pub open(invocationCwd str, compilerVersion str, targetTriple str) !$Cache:
     defer thinLtoInputsDir.free()
     try fs.makeDirs(thinLtoInputsDir)
 
-    rootCopy := try strings.copy(root)
-    identityRoot str, identityError error = fs.canonicalize(invocationCwd)
-    if identityError.nok():
-        rootCopy.free()
-        throw identityError
-    ..
-    ret Cache(root=move rootCopy, identityRoot=move identityRoot, version=try strings.copy(compilerVersion), targetTriple=try strings.copy(targetTriple))
+    identityRoot := try fs.canonicalize(invocationCwd)
+    onerror identityRoot.free()
+    version := try strings.copy(compilerVersion)
+    onerror version.free()
+    triple := try strings.copy(targetTriple)
+    ret Cache(root=move root, identityRoot=move identityRoot, version=move version, targetTriple=move triple, temporary=temporary)
 ..
 
 destr Cache.close() !void:
-    this.root.free()
-    this.identityRoot.free()
-    this.version.free()
-    this.targetTriple.free()
+    defer this.root.free()
+    defer this.identityRoot.free()
+    defer this.version.free()
+    defer this.targetTriple.free()
+    if this.temporary:
+        try fs.removeTree(this.root)
+    ..
 ..
 
 sourceIdentity(cache Cache*, filePath str) !$str:
@@ -670,10 +717,17 @@ pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threa
     thinLtoCachePath := try join2(cache.root, "thinlto")
     defer thinLtoCachePath.free()
     try fs.makeDirs(thinLtoCachePath)
-    thinLtoCacheArgument := try strings.concat("-Wl,--thinlto-cache-dir=", thinLtoCachePath)
+    msvcTarget := platform.isMsvcTarget()
+    cacheFlag := "-Wl,--thinlto-cache-dir="
+    jobsFlag := "-Wl,--thinlto-jobs="
+    if msvcTarget:
+        cacheFlag = "-Wl,/lldltocache:"
+        jobsFlag = "-Wl,/opt:lldltojobs="
+    ..
+    thinLtoCacheArgument := try strings.concat(cacheFlag, thinLtoCachePath)
     defer thinLtoCacheArgument.free()
     try arguments.pushRight(try strings.copy(thinLtoCacheArgument))
-    thinLtoJobsArgument := try strings.concat("-Wl,--thinlto-jobs=", thinLtoJobs)
+    thinLtoJobsArgument := try strings.concat(jobsFlag, thinLtoJobs)
     defer thinLtoJobsArgument.free()
     try arguments.pushRight(try strings.copy(thinLtoJobsArgument))
     if produceSharedLibrary:
@@ -682,7 +736,11 @@ pub linkModules(cache Cache*, files fctx.FileArray, optimizationLevel u64, threa
         try arguments.pushRight(try strings.copy("-r"))
     ..
     if platform.isWindows() && produceExecutable:
-        try arguments.pushRight(try strings.copy("-municode"))
+        if msvcTarget:
+            try arguments.pushRight(try strings.copy("-Wl,/entry:wmainCRTStartup"))
+        else:
+            try arguments.pushRight(try strings.copy("-municode"))
+        ..
     ..
     optimizationFlag := try strings.concat("-O", optimization)
     defer optimizationFlag.free()

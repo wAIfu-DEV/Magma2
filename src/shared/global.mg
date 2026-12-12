@@ -49,7 +49,7 @@ pub global stdout buf.Writer
 pub global stdin buf.Reader
 
 pub global cwd str = UNSET
-pub global compilerPath str = UNSET
+pub global compilerFingerprint str = ""
 pub global stdLibRoot str = UNSET
 pub global mainUniqueName str = UNSET
 pub global targetTriple str = UNSET

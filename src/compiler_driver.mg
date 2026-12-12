@@ -47,7 +47,6 @@ use "shared/origin" org
 use "shared/node_types" nt
 use "decl_resolver" dclr
 use "make_absolute" mk_abs
-use "compiler_version" compiler_version
 use "llvm_cache" llvm_cache
 use "llvm_cache_fingerprint" llvm_cache_fingerprint
 use "safety_cache" safety_cache
@@ -154,7 +153,6 @@ mainWithInput(flags options.CompilerFlags, cancellation abort.Signal, lspMode bo
     ..
     try gl.initGlobal()
 
-    gl.compilerPath = flags.executablePath
     gl.prettyDiagnostics = not flags.uglyDiag && not lspMode
     lsp.sampleLspAnalysisStage(connection, documentVersion, "after-global-init")
     gl.pipelineCancellation = cancellation
@@ -172,7 +170,7 @@ mainWithInput(flags options.CompilerFlags, cancellation abort.Signal, lspMode bo
     gl.DLL_OUTPUT = emitDLL
 
     if flags.target == "":
-        gl.targetTriple = compiler_version.TARGET_TRIPLE
+        gl.targetTriple = platform.DEFAULT_TARGET_TRIPLE
     else:
         gl.targetTriple = flags.target
     ..
@@ -271,7 +269,7 @@ mainWithInput(flags options.CompilerFlags, cancellation abort.Signal, lspMode bo
             .writeLn("## LSP: SAFETY CACHE PROBE")
             .end()
 
-        safetyCacheProbe = try safety_cache.startProbe(absolute, compiler_version.VERSION, flags.strictChecking, safety_cache.configFromGlobals())
+        safetyCacheProbe = try safety_cache.startProbe(absolute, gl.compilerFingerprint, flags.strictChecking, safety_cache.configFromGlobals())
     ..
     defer safetyCacheProbe.close()
 
@@ -403,11 +401,7 @@ mainWithInput(flags options.CompilerFlags, cancellation abort.Signal, lspMode bo
     defer cacheVersion.free()
     targetCacheVersion := try strings.concat(cacheVersion, gl.targetTriple)
     defer targetCacheVersion.free()
-    targetVersionSeparator := try strings.concat(targetCacheVersion, "\n")
-    defer targetVersionSeparator.free()
-    targetAndCompiler := try strings.concat(targetVersionSeparator, gl.compilerPath)
-    defer targetAndCompiler.free()
-    cache := try llvm_cache.open(gl.cwd, targetAndCompiler, gl.targetTriple)
+    cache := try llvm_cache.open(gl.cwd, targetCacheVersion, gl.targetTriple, gl.compilerFingerprint == "")
     defer cache.close()
 
     if flags.explainCache:
@@ -453,7 +447,7 @@ mainWithInput(flags options.CompilerFlags, cancellation abort.Signal, lspMode bo
             if safetyDiagnostics.countBytes() > 0:
                 try gl.startLog(.DEFAULT).write(safetyDiagnostics).end()
             ..
-            cacheStoreError := safety_cache.store(absolute, compiler_version.VERSION, flags.strictChecking, safetyErr.nok(), safetyDiagnostics, checkedFiles, safetyConfig)
+            cacheStoreError := safety_cache.store(absolute, gl.compilerFingerprint, flags.strictChecking, safetyErr.nok(), safetyDiagnostics, checkedFiles, safetyConfig)
             if cacheStoreError.nok():
                 try gl.startLog(.DEBUG).writeLn("SAFETY CACHE STORE FAILED").end()
             ..

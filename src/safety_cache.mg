@@ -43,7 +43,7 @@ pub configFromGlobals() Config:
         moddingFeature=gl.MODDING_FEATURE,
         naked=gl.naked,
         safetyFeaturesEnabled=gl.SAFETY_FEATURES_ENABLED,
-        cacheEnabled=gl.FEATURE_SAFETY_CACHE,
+        cacheEnabled=gl.FEATURE_SAFETY_CACHE && gl.compilerFingerprint != "",
     )
 ..
 

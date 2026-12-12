@@ -1,7 +1,6 @@
 mod compiler_options
 
 pub CompilerFlags(
-    executablePath str
     threadCnt u64
     optLevel u64
     timings bool

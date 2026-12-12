@@ -3,6 +3,12 @@ mod compiler_platform
 use "std:strings" strings
 use "shared/global" gl
 
+@platform("linux")
+pub const DEFAULT_TARGET_TRIPLE str = "x86_64-pc-linux-gnu"
+
+@platform("windows")
+pub const DEFAULT_TARGET_TRIPLE str = "x86_64-pc-windows-msvc"
+
 componentEquals(target str, start u64, end u64, expected str) bool:
     expectedLength := expected.countBytes()
     if end - start != expectedLength:
@@ -84,6 +90,10 @@ pub matches(name str) bool:
 
 pub isWindows() bool:
     ret matches("windows")
+..
+
+pub isMsvcTarget() bool:
+    ret isWindows() && hasComponentPrefix(gl.targetTriple, "msvc")
 ..
 
 pub is32BitTarget() bool:

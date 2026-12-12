@@ -47,7 +47,6 @@ use "shared/origin" org
 use "shared/node_types" nt
 use "decl_resolver" dclr
 use "make_absolute" mk_abs
-use "compiler_version" compiler_version
 use "llvm_cache" llvm_cache
 use "llvm_cache_fingerprint" llvm_cache_fingerprint
 use "safety_cache" safety_cache
@@ -312,7 +311,7 @@ lspSafetyWorkerRun(task LspSafetyTask*) !bool:
         safetyErr error = errors.ok()
         cacheHit bool = false
         cacheFailed bool = false
-        cacheCandidate, probeError := safety_cache.startProbe(request.path, compiler_version.VERSION, request.strictChecking, request.config)
+        cacheCandidate, probeError := safety_cache.startProbe(request.path, gl.compilerFingerprint, request.strictChecking, request.config)
         if probeError.ok():
             candidateResult, candidateError := cacheCandidate.awaitCandidate()
             if candidateError.ok():
@@ -348,7 +347,7 @@ lspSafetyWorkerRun(task LspSafetyTask*) !bool:
                 throw diagnosticsCopyError
             ..
             safetyOutcome.free()
-            cacheStoreError := safety_cache.store(request.path, compiler_version.VERSION, request.strictChecking, safetyErr.nok(), storedDiagnostics, request.files, request.config)
+            cacheStoreError := safety_cache.store(request.path, gl.compilerFingerprint, request.strictChecking, safetyErr.nok(), storedDiagnostics, request.files, request.config)
             storedDiagnostics.free()
             if cacheStoreError.nok():
                 cacheStoreError = errors.ok()

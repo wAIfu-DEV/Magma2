@@ -80,7 +80,6 @@ pub main(args str[]) !u32:
     ctx.alloc = allocator
 
     flags := options.CompilerFlags(
-        executablePath=""
         threadCnt=0
         optLevel=3
         timings=false
@@ -104,9 +103,6 @@ pub main(args str[]) !u32:
         lspDebugAlloc=false
         uglyDiag=false
     )
-    if args.count() > 0:
-        flags.executablePath = args[0]
-    ..
 
     flagsParser := try flag.new(allocator, "magma")
     defer flagsParser.free()
@@ -160,6 +156,12 @@ pub main(args str[]) !u32:
     if flags.help || args.count() == 1:
         try flagsParser.writeUsage(gl.stdout.writer())
         ret 0
+    ..
+
+    fingerprint, fingerprintError := llvm_cache.executableFingerprint()
+    defer fingerprint.free()
+    if fingerprintError.ok():
+        gl.compilerFingerprint = fingerprint
     ..
 
     if flags.lsp:
