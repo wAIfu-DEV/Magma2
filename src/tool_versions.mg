@@ -9,6 +9,7 @@ use "std:process" proc
 use "std:strings" strings
 use "std:errors" errors
 use "std:future" fut
+use "std:executor" executor
 use "shared/global" gl
 
 pub ToolVersions(
@@ -55,7 +56,10 @@ runToolVersionProbe(task bool*) !$str:
     ret try strings.concat(llvmOptSeparator, clangOutput)
 ..
 
-pub startToolVersionProbe() !$fut.Future[str]:
+pub startToolVersionProbe(active bool) !$fut.Future[str]:
+    if not active:
+        ret fut.Future[str](state=none, task=executor.Awaitable[u64, executor.RawTask](value=0, context=none, awaitRaw=none))
+    ..
     ret try fut.new[str, bool](ctx.exec, runToolVersionProbe, true)
 ..
 
@@ -79,6 +83,10 @@ pub awaitToolVersionsIfActive(value $fut.Future[str]) !$ToolVersions:
 ..
 
 awaitAndFreeToolVersion(value $fut.Future[str]) !bool:
+    if value.state == none:
+        ignored u64 = try value.task.await()
+        ret true
+    ..
     output := try awaitToolVersion(move value)
     output.free()
     ret true

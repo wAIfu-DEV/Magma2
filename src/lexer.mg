@@ -342,7 +342,7 @@ handleNonAlphaKeyword(l Lexer*, cpt utf.Codepoint) !tkt.Token:
     bestSize u64 = 0
     bestKwType tkt.KwType = tkt.KwType._END
 
-    i u64 = cast.u8to64(tkt.getKwFirstByteHead(strgs.byteAt(l.content, l.idx)))
+    i u64 = tkt.getKwFirstByteHead(strgs.byteAt(l.content, l.idx))
     loop i != 0:
         kwT tkt.KwType = cast.u64to8(i)
         kw := try tkt.getKwRepr(kwT)

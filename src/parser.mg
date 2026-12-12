@@ -736,7 +736,7 @@ parseExpression(p Parser*, minPrec u8) !nt.Expr*:
         ..
         right := try parseExpression(p, rightMin)
         if op.kwType == tkt.KwType.EQUAL || op.kwType == tkt.KwType.INFER:
-            left = try makeExpr(p, nt.Expr.Assign(type=none, assignee=left, expr=right, sourcePos=op.pos, resolvedFieldIndex=0, hasResolvedFieldIndex=false))
+            left = try makeExpr(p, nt.Expr.Assign(type=none, assignee=left, expr=right, sourcePos=op.pos, resolvedFieldIndex=0, hasResolvedFieldIndex=false, isCallDesignator=false))
         else:
             left = try makeExpr(p, nt.Expr.Binary(type=none, op=cast.u64to8(op.kwType), left=left, right=right, sourcePos=op.pos, protoEquality=false, stringEquality=false, floatingPoint=false, unsignedOperation=false))
         ..
@@ -770,8 +770,21 @@ parseCallArgs(p Parser*, argumentSpans nt.NodeArray[nt.SourceSpan]*) !$nt.NodeAr
             if t.kwType == tkt.KwType.PAREN_CL:
                 break
             ..
-            argumentStart := try p.file.tokens.get(p.idx)
+            argumentIndex := p.idx
+            argumentStart := try p.file.tokens.get(argumentIndex)
             value := try parseExpression(p, 0)
+            # Only a bare name followed by '=' is a call designator.
+            # A grouped assignment keeps its ordinary expression semantics.
+            if isNameToken(argumentStart) && p.idx > argumentIndex + 1:
+                equals := try p.file.tokens.get(argumentIndex + 1)
+                if equals.kwType == tkt.KwType.EQUAL:
+                    match value as argument:
+                    case nt.Expr.Assign:
+                        argument.isCallDesignator = true
+                    else:
+                    ..
+                ..
+            ..
             argumentEnd := try p.file.tokens.get(p.idx - 1)
             try values.pushRight(ctx.alloc, value)
             try argumentSpans.pushRight(ctx.alloc, nt.SourceSpan(sourceStart=argumentStart.sourceStart, sourceEnd=argumentEnd.sourceEnd))

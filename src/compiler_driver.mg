@@ -92,6 +92,34 @@ resolveLinkOutput(output str, emitExecutable bool) !$str:
     ret try strings.copy(output)
 ..
 
+resolveStdRoot(cwd str, configuredRoot str, lspMode bool) !$str:
+    if configuredRoot != "":
+        ret try path.join([]str(cwd, configuredRoot))
+    ..
+
+    localRoot := try path.join([]str(cwd, "std"))
+    if not lspMode:
+        ret move localRoot
+    ..
+    onerror localRoot.free()
+
+    corePath := try path.join([]str(localRoot, "core.mg"))
+    defer corePath.free()
+    info, metadataError := fs.metadata(corePath)
+    if metadataError.ok() && info.kind().isFile():
+        ret move localRoot
+    ..
+
+    # Editors can launch the server with a working directory outside the project.
+    executable := try proc.executablePath()
+    defer executable.free()
+    directory := try path.parent(executable)
+    defer directory.free()
+    bundledRoot := try path.join([]str(directory, "std"))
+    localRoot.free()
+    ret move bundledRoot
+..
+
 pub mainWithOptions(flags options.CompilerFlags, cancellation abort.Signal, lspMode bool) !u32:
     ret try mainWithInput(flags, cancellation, lspMode, "", "", "", 0, none)
 ..
@@ -201,11 +229,7 @@ mainWithInput(flags options.CompilerFlags, cancellation abort.Signal, lspMode bo
         .end()
 
     gl.cwd = try fs.currentDir()
-    if flags.stdRoot == "":
-        gl.stdLibRoot = try path.join([]str(gl.cwd, "std"))
-    else:
-        gl.stdLibRoot = try mk_abs.makeAbsolute(flags.stdRoot, gl.cwd)
-    ..
+    gl.stdLibRoot = try resolveStdRoot(gl.cwd, flags.stdRoot, lspMode)
 
     # startLog returns a writer and locks the stdout for other threads until .end is called
     # this keeps printed lines uninterrupted by concurrent writes
@@ -290,7 +314,7 @@ mainWithInput(flags options.CompilerFlags, cancellation abort.Signal, lspMode bo
         throw pipelineStartError
     ..
 
-    toolVersionFuture, toolStartError := tools.startToolVersionProbe()
+    toolVersionFuture, toolStartError := tools.startToolVersionProbe(not lspMode)
     if toolStartError.nok():
         helpers.discardErrorFuture(move pipelineFuture)
         throw toolStartError
@@ -307,8 +331,7 @@ mainWithInput(flags options.CompilerFlags, cancellation abort.Signal, lspMode bo
     ..
 
     pipeErr error, pipeFutureError error = pipelineFuture.await()
-    toolVersionOutput := try tools.awaitToolVersion(move toolVersionFuture)
-    toolVersions := try tools.decodeToolVersions(move toolVersionOutput)
+    toolVersions := try tools.awaitToolVersionsIfActive(move toolVersionFuture)
     defer toolVersions.free()
     lsp.sampleLspAnalysisStage(connection, documentVersion, "after-lex-parse")
 

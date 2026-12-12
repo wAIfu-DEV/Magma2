@@ -383,7 +383,7 @@ cloneExpression(c Checker*, source nt.Expr*) !nt.Expr*:
     case nt.Expr.Try:
         ret try makeNodeExpression(c, nt.Expr.Try(type=try cloneType(c, value.type), call=try cloneExpression(c, value.call), sourcePos=value.sourcePos, sourceStart=value.sourceStart, sourceEnd=value.sourceEnd))
     case nt.Expr.Assign:
-        ret try makeNodeExpression(c, nt.Expr.Assign(type=try cloneType(c, value.type), assignee=try cloneExpression(c, value.assignee), expr=try cloneExpression(c, value.expr), sourcePos=value.sourcePos, resolvedFieldIndex=value.resolvedFieldIndex, hasResolvedFieldIndex=value.hasResolvedFieldIndex))
+        ret try makeNodeExpression(c, nt.Expr.Assign(type=try cloneType(c, value.type), assignee=try cloneExpression(c, value.assignee), expr=try cloneExpression(c, value.expr), sourcePos=value.sourcePos, resolvedFieldIndex=value.resolvedFieldIndex, hasResolvedFieldIndex=value.hasResolvedFieldIndex, isCallDesignator=value.isCallDesignator))
     case nt.Expr.Return:
         ret try makeNodeExpression(c, nt.Expr.Return(expr=try cloneExpression(c, value.expr), sourcePos=value.sourcePos))
     case nt.Expr.Throw:
@@ -3867,6 +3867,11 @@ checkExpressionWithResultContext(c Checker*, expression nt.Expr*, scope dclr.Sco
         ..
         ret value.type
     case nt.Expr.Assign:
+        if value.isCallDesignator:
+            c.failurePos = value.sourcePos
+            c.hasFailurePos = true
+            throw "named arguments require a function declaration"
+        ..
         previousFailurePos := c.failurePos
         previousHasFailurePos := c.hasFailurePos
         c.failurePos = value.sourcePos
@@ -4171,6 +4176,17 @@ checkAssignmentTarget(c Checker*, expression nt.Expr*, scope dclr.Scope*) !void:
     ..
 ..
 
+setCallArgumentFailureSpan(c Checker*, index u64) !void:
+    if index >= c.callArgumentSpans.count():
+        ret
+    ..
+
+    span := try c.callArgumentSpans.get(index)
+    c.failureSourceStart = span.sourceStart
+    c.failureSourceEnd = span.sourceEnd
+    c.hasFailureSourceSpan = span.sourceEnd > span.sourceStart
+..
+
 checkCallArgsWithTypes(c Checker*, expected nt.NodeArray[nt.Type*], actual nt.NodeArray[nt.Expr*], actualTypes nt.TypePointerArray, scope dclr.Scope*) !void:
     if expected.count() != actual.count() || (actualTypes.count() != 0 && actual.count() != actualTypes.count()):
         throw "call argument count does not match the function signature"
@@ -4194,12 +4210,7 @@ checkCallArgsWithTypes(c Checker*, expected nt.NodeArray[nt.Type*], actual nt.No
         ..
         actualType = try applyNumericContext(c, actual.get(i), expectedType, actualType)
         if not (try isCompatible(c, expectedType, actualType)):
-            if i < c.callArgumentSpans.count():
-                argumentSpan := try c.callArgumentSpans.get(i)
-                c.failureSourceStart = argumentSpan.sourceStart
-                c.failureSourceEnd = argumentSpan.sourceEnd
-                c.hasFailureSourceSpan = argumentSpan.sourceEnd > argumentSpan.sourceStart
-            ..
+            try setCallArgumentFailureSpan(c, i)
             throw "call argument type is incompatible with the function signature"
         ..
     ..
@@ -4536,12 +4547,51 @@ declArgTypes(c Checker*, arguments dclr.DeclArray, scope dclr.Scope*) !$nt.NodeA
     ret move types
 ..
 
+# Once the labels are checked, the values follow the same path as positional
+# arguments through inference, ownership checking, and lowering.
+bindFunctionCallArguments(c Checker*, parameters dclr.DeclArray, arguments nt.NodeArray[nt.Expr*]) !void:
+    if parameters.count() != arguments.count():
+        throw "call argument count does not match the function signature"
+    ..
+
+    for i := 0 to arguments.count():
+        argument := try arguments.get(i)
+        match argument as assignment:
+        case nt.Expr.Assign:
+            if not assignment.isCallDesignator:
+                continue
+            ..
+
+            parameter := try parameters.get(i)
+            match parameter.kind as formal:
+            case dclr.DeclKind.Argument:
+                match assignment.assignee as label:
+                case nt.Expr.Named:
+                    if label.name == formal.name:
+                        try arguments.set(i, assignment.expr)
+                        continue
+                    ..
+                else:
+                ..
+            else:
+            ..
+
+            c.failurePos = assignment.sourcePos
+            c.hasFailurePos = true
+            try setCallArgumentFailureSpan(c, i)
+            throw "argument label does not match the parameter at this position"
+        else:
+        ..
+    ..
+..
+
 checkCallDecl(c Checker*, declaration dclr.Decl*, arguments nt.NodeArray[nt.Expr*], scope dclr.Scope*) !nt.Type*:
     c.callSignaturePos = declaration.sourcePos
     c.callSignatureFile = try gl.files.get(declaration.module.path)
     kind := addrof declaration.kind
     match kind as value:
     case dclr.DeclKind.Function:
+        try bindFunctionCallArguments(c, value.args, arguments)
         expected := try declArgTypes(c, value.args, scope)
         try checkCallArgs(c, expected, arguments, scope)
         try checkType(c, value.returnType, scope, true)
@@ -4698,9 +4748,7 @@ instantiateGenericCall(c Checker*, declaration dclr.Decl*, arguments nt.NodeArra
     actualTypes := nt.emptyTypePointerArray()
     match declaration.kind as callable:
     case dclr.DeclKind.Function:
-        if callable.args.count() != arguments.count():
-            throw "call argument count does not match the function signature"
-        ..
+        try bindFunctionCallArguments(c, callable.args, arguments)
         if explicitTypes.count() == 0:
             inferenceFormals = try declArgTypes(c, callable.args, scope)
         ..
@@ -5158,7 +5206,7 @@ checkIndirectCall(c Checker*, owner nt.Expr*, arguments nt.NodeArray[nt.Expr*], 
                         restoreBindingCount(c, baseCount)
                         ret result
                     ..
-                    ownerType = ownerType
+                    try bindFunctionCallArguments(c, memberKind.args, arguments)
                 case dclr.DeclKind.Struct:
                     if memberKind.typeParams.count() != 0:
                         ret try instantiateGenericCall(c, directMember.decl, arguments, nt.emptyTypeArray(), scope, typeArgsOut, expectedResult)

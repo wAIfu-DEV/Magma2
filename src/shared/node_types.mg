@@ -422,7 +422,7 @@ pub union Expr impl Node(
     TemplatedIndirectCall(type Type*, owner Expr*, args NodeArray[Expr*], argumentSpans NodeArray[SourceSpan], typeArgs NodeArray[Type*], sourcePos origin.FilePos, sourceStart u64, sourceEnd u64, callKind CallKind, target declr.Decl*)
     GenericApply(type Type*, owner Expr*, typeArgs NodeArray[Type*])
     Try(type Type*, call Expr*, sourcePos origin.FilePos, sourceStart u64, sourceEnd u64)
-    Assign(type Type*, assignee Expr*, expr Expr*, sourcePos origin.FilePos, resolvedFieldIndex u64, hasResolvedFieldIndex bool)
+    Assign(type Type*, assignee Expr*, expr Expr*, sourcePos origin.FilePos, resolvedFieldIndex u64, hasResolvedFieldIndex bool, isCallDesignator bool)
     Return(expr Expr*, sourcePos origin.FilePos)
     Throw(expr Expr*, sourcePos origin.FilePos)
 )
